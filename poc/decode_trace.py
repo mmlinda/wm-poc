@@ -266,12 +266,13 @@ def trace_image(path: str, env: dict, rows: list, as_json: bool) -> int:
             from crypto_utils import verify_watermark_id   # noqa: E402
             pairs = HW_pairs(rows)
             known = {str(r["watermark_id"]) for r in rows}
-            budget = float(env.get("IMG_DECODE_SECONDS", 90))
+            # 0 = 不限时：溯源是低频但极关键的操作，宁可跑十几分钟也要穷举完
+            budget = float(env.get("IMG_DECODE_SECONDS", 0) or 0)
             t0 = _t.time()
             hit, q_used, scanned, truncated = "", None, 0, False
             for q in (32, 16):
                 for (x0, mu) in pairs:
-                    if _t.time() - t0 > budget:
+                    if budget > 0 and _t.time() - t0 > budget:
                         truncated = True
                         break
                     scanned += 1
@@ -417,6 +418,12 @@ def main() -> int:
     wid, ch = extract_watermark(args.epub, keys_list=keys_list,
                                 max_pages=args.max_pages,
                                 max_images=args.max_images)
+    # 增强层解出的是 "WM-短码"（没有后缀签名段），按前缀映射回库里的完整 ID
+    if wid and wid.count("-") == 1:
+        full = next((r["watermark_id"] for r in rows
+                     if wid.split("-")[1].lower() in str(r["watermark_id"]).lower()), "")
+        if full:
+            wid = full
 
     # 7 层体检：**没命中也要做**。
     # "抓不到水印"本身需要解释 —— 是本来就没嵌过，还是被对方清干净了？
