@@ -1,0 +1,43 @@
+name: watchdog
+
+# 僵尸批次清理：running/queued 超过阈值没动静 → 判 failed，释放 dedup 锁。
+# 以前这个接口只有测试在调，线上没人跑；结果 2026-11-27 的 4 个 15 份批次
+# 一直卡在 running/done=0，占着"同一人同一书在飞"的唯一索引，重跑也提交不进去。
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"      # 每 30 分钟
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "running 超过多少分钟判死"
+        default: "30"
+      queue_minutes:
+        description: "queued 超过多少分钟判死"
+        default: "45"
+
+permissions:
+  contents: read
+
+jobs:
+  reap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 调用看门狗
+        env:
+          TOKEN: ${{ secrets.WATCHDOG_TOKEN }}
+          WORKER: ${{ vars.WORKER_URL || 'https://xiuxiu.0668899.xyz' }}
+          MIN: ${{ inputs.minutes || '30' }}
+          QMIN: ${{ inputs.queue_minutes || '45' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TOKEN:-}" ]; then
+            echo "::error title=缺 WATCHDOG_TOKEN::仓库 Secrets 里没有 WATCHDOG_TOKEN"; exit 1
+          fi
+          code=$(curl -sS -o /tmp/out.json -w '%{http_code}' -X POST \
+            -H "Content-Type: application/json" -H "X-Watchdog-Token: ${TOKEN}" \
+            -d "{\"minutes\":${MIN},\"queue_minutes\":${QMIN}}" \
+            "${WORKER}/internal/watchdog")
+          echo "HTTP ${code}"; cat /tmp/out.json; echo
+          [ "${code}" = "200" ]
