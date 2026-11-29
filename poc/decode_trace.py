@@ -256,21 +256,45 @@ def trace_image(path: str, env: dict, rows: list, as_json: bool) -> int:
                        "note": "解码器不可用：%s" % str(e)[:60], "trace": ""})
 
     # ② 老通道 img4：密钥来自库，Q 取决于容器格式
+    #    注意：decode_image 会返回"候选"，有水印 id 但可能是误报 —— 必须
+    #    ① 验签 ② 库里确实有这条，否则会把垃圾串当命中（实测踩过）。
+    #    另外它要逐条试密钥（430 条 ≈ 几分钟），必须有时间预算。
     if not wid:
+        import time as _t
         try:
             from core import image_watermark as QIM   # noqa: E402
-            keys = [tuple(k) for k in HW_pairs(rows)]
-            hit, q_used = "", None
+            from crypto_utils import verify_watermark_id   # noqa: E402
+            pairs = HW_pairs(rows)
+            known = {str(r["watermark_id"]) for r in rows}
+            budget = float(env.get("IMG_DECODE_SECONDS", 90))
+            t0 = _t.time()
+            hit, q_used, scanned, truncated = "", None, 0, False
             for q in (32, 16):
-                h = QIM.decode_image(raw, keys, q=q)
-                if h:
-                    hit, q_used = h, q
+                for (x0, mu) in pairs:
+                    if _t.time() - t0 > budget:
+                        truncated = True
+                        break
+                    scanned += 1
+                    res = QIM.decode_image(raw, [(x0, mu)], q=q)
+                    if not res:
+                        continue
+                    cand = str(res[0].get("watermark_id") or "")
+                    if not cand or cand not in known:
+                        continue
+                    try:
+                        if not verify_watermark_id(cand):
+                            continue
+                    except Exception:
+                        continue
+                    hit, q_used = cand, q
                     break
+                if hit or truncated:
+                    break
+            note = ("可解出（Q=%s，试了 %d 组）" % (q_used, scanned)) if hit else \
+                   ("未检出" + ("（超时，只试了 %d 组）" % scanned if truncated else "（试了 %d 组）" % scanned))
             layers.append({"key": "image_qim", "group": "图片层", "name": "图片 DCT（旧通道）",
                            "carrier": "真彩图亮度域中频 QIM",
-                           "state": "alive" if hit else "absent",
-                           "note": ("可解出（Q=%s）" % q_used) if hit else "未检出",
-                           "trace": ""})
+                           "state": "alive" if hit else "absent", "note": note, "trace": ""})
             if hit:
                 wid, chan = hit, "image_qim"
         except Exception as e:                   # noqa: BLE001
@@ -286,7 +310,9 @@ def trace_image(path: str, env: dict, rows: list, as_json: bool) -> int:
                "layers": layers,
                "verdict": "可溯源" if wid else "无法溯源",
                "summary": ("图片层命中（%s）" % chan) if wid else
-                          "单张图未解出：可能是老成品（无增强层）且已被裁剪/压缩",
+                          "这张图里没解出水印：增强层不存在（老成品）或已被裁剪/缩放；"
+                          "老通道要求图片是**原始字节**，另存/截图都会破坏它。"
+                          "要单图可溯源，需要用新版重新打标。",
                "strongest": chan, "kind": "image"}
         print("TRACE_JSON=" + json.dumps(out, ensure_ascii=False))
         return 0 if wid else 1
