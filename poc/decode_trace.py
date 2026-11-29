@@ -215,6 +215,15 @@ def mark_running() -> None:
         pass                     # 打卡失败不影响解码
 
 
+def is_image_file(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+        return head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n"
+    except OSError:
+        return False
+
+
 def trace_image(path: str, env: dict, rows: list, as_json: bool) -> int:
     """单张 jpg/png 的溯源：先新增强层，再老 img4 通道。
 
@@ -372,7 +381,9 @@ def main() -> int:
     from watermark_embed import extract_watermark       # noqa: E402
 
     # ---- 单张图片：只跑图片层（截图溯源）----
-    if args.epub.lower().endswith((".jpg", ".jpeg", ".png")):
+    # 不能只看扩展名：Actions 里下载落地名固定是 suspect.epub，
+    # 真正的格式要看文件头（JPEG FFD8 / PNG 89504E47）。
+    if is_image_file(args.epub):
         return trace_image(args.epub, env, rows, args.json)
 
     print("用 %d 组候选密钥解码…" % len(keys_list))
