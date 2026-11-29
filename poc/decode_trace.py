@@ -453,6 +453,17 @@ def main() -> int:
             "qq": hit.get("qq"), "book_id": hit.get("book_id"),
             "batch_id": hit.get("batch_id"),
         }
+        # 增强层命中时，体检报告里没有这一行（它是新层），手工补一条，别让详情空着
+        if ch == "image_hwv1" and wid:
+            out["layers"] = [{
+                "key": "image_hwv1", "group": "图片层", "name": "增强层（抗裁剪）",
+                "carrier": "DWT 低频 + SVD + tile 冗余", "state": "alive",
+                "note": "可解出（截图/缩放/压缩后仍可解）", "trace": "",
+            }] + list(rep.get("layers") or []) if rep else [{
+                "key": "image_hwv1", "group": "图片层", "name": "增强层（抗裁剪）",
+                "carrier": "DWT 低频 + SVD + tile 冗余", "state": "alive",
+                "note": "可解出（截图/缩放/压缩后仍可解）", "trace": "",
+            }]
         if rep:
             out.update({
                 "layers": rep.get("layers"), "summary": rep.get("summary"),
