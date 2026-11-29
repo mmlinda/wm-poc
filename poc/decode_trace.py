@@ -215,6 +215,100 @@ def mark_running() -> None:
         pass                     # 打卡失败不影响解码
 
 
+def trace_image(path: str, env: dict, rows: list, as_json: bool) -> int:
+    """单张 jpg/png 的溯源：先新增强层，再老 img4 通道。
+
+    盗版常见形态：只把带水印的那张插图截图发出来。整本 epub 拿不到，
+    7 层扫描没有意义，只看图片层。
+    """
+    import os as _os
+    sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    raw = open(path, "rb").read()
+    layers, wid, chan = [], "", ""
+
+    # ① 新增强层（DWT-SVD + tile 冗余 + 多数表决）
+    try:
+        import hw_proto as HW                    # noqa: E402
+        w2 = HW.decode_file(path)
+        if w2:
+            # 增强层解出的是"短 ID"（10 hex），映射回库里的完整 watermark_id
+            full = next((r["watermark_id"] for r in rows
+                         if w2.lower() in str(r["watermark_id"]).lower()), "")
+            w2 = full or ""
+        layers.append({"key": "image_hwv1", "group": "图片层", "name": "增强层（抗裁剪）",
+                       "carrier": "DWT 低频 + SVD + tile 冗余",
+                       "state": "alive" if w2 else "absent",
+                       "note": "可解出" if w2 else "未检出（老成品没有这一层）", "trace": ""})
+        if w2:
+            wid, chan = w2, "image_hwv1"
+    except Exception as e:                       # noqa: BLE001
+        layers.append({"key": "image_hwv1", "group": "图片层", "name": "增强层（抗裁剪）",
+                       "carrier": "-", "state": "absent",
+                       "note": "解码器不可用：%s" % str(e)[:60], "trace": ""})
+
+    # ② 老通道 img4：密钥来自库，Q 取决于容器格式
+    if not wid:
+        try:
+            from core import image_watermark as QIM   # noqa: E402
+            keys = [tuple(k) for k in HW_pairs(rows)]
+            hit, q_used = "", None
+            for q in (32, 16):
+                h = QIM.decode_image(raw, keys, q=q)
+                if h:
+                    hit, q_used = h, q
+                    break
+            layers.append({"key": "image_qim", "group": "图片层", "name": "图片 DCT（旧通道）",
+                           "carrier": "真彩图亮度域中频 QIM",
+                           "state": "alive" if hit else "absent",
+                           "note": ("可解出（Q=%s）" % q_used) if hit else "未检出",
+                           "trace": ""})
+            if hit:
+                wid, chan = hit, "image_qim"
+        except Exception as e:                   # noqa: BLE001
+            layers.append({"key": "image_qim", "group": "图片层", "name": "图片 DCT（旧通道）",
+                           "carrier": "-", "state": "absent",
+                           "note": "解码器不可用：%s" % str(e)[:60], "trace": ""})
+
+    hit = next((r for r in rows if r["watermark_id"] == wid), {}) if wid else {}
+    if as_json:
+        out = {"ok": bool(wid), "watermark_id": wid, "channel": chan,
+               "qq": hit.get("qq"), "book_id": hit.get("book_id"),
+               "batch_id": hit.get("batch_id"),
+               "layers": layers,
+               "verdict": "可溯源" if wid else "无法溯源",
+               "summary": ("图片层命中（%s）" % chan) if wid else
+                          "单张图未解出：可能是老成品（无增强层）且已被裁剪/压缩",
+               "strongest": chan, "kind": "image"}
+        print("TRACE_JSON=" + json.dumps(out, ensure_ascii=False))
+        return 0 if wid else 1
+    if wid:
+        print("\n命中！watermark_id=%s 通道=%s qq=%s book=%s"
+              % (wid, chan, hit.get("qq"), hit.get("book_id")))
+        return 0
+    print("未命中：这张图里没有可识别的水印")
+    return 1
+
+
+def HW_pairs(rows):
+    """把库里的记录展开成 (x0, mu) 候选（老 img4 通道用）。"""
+    try:
+        from core.keys import WatermarkKeys
+    except Exception:                             # noqa: BLE001
+        return []
+    out = []
+    for r in rows:
+        if not (r.get("css_key") and r.get("lsb_key")):
+            continue
+        try:
+            out += WatermarkKeys(
+                watermark_id=r["watermark_id"],
+                chaos_seed=float(r["chaos_seed"]), chaos_mu=float(r["chaos_mu"]),
+                css_key=r["css_key"], lsb_key=r["lsb_key"]).all_keys()
+        except Exception:                         # noqa: BLE001
+            continue
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="可疑 EPUB 溯源（密钥取 Turso）")
     ap.add_argument("epub", nargs="?", default="", help="可疑文件路径")
@@ -276,6 +370,10 @@ def main() -> int:
 
     sys.path.insert(0, os.path.abspath(TOOL))
     from watermark_embed import extract_watermark       # noqa: E402
+
+    # ---- 单张图片：只跑图片层（截图溯源）----
+    if args.epub.lower().endswith((".jpg", ".jpeg", ".png")):
+        return trace_image(args.epub, env, rows, args.json)
 
     print("用 %d 组候选密钥解码…" % len(keys_list))
     mark_running()
