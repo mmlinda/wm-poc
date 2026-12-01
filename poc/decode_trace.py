@@ -435,24 +435,6 @@ def main() -> int:
         LR = None
         print("[!] 层体检模块不可用：%s" % e, file=sys.stderr)
 
-    rep = None
-    if LR is not None:
-        try:
-            # 已命中时层体检只做浅扫：完整再扫一遍等于把时间翻倍，
-            # 而命中的层已经由上面那次扫描给出了结论。
-            rep = LR.analyze_layers(args.epub, keys_list,
-                                    watermark_id=wid,
-                                    max_pages=min(args.max_pages, 4),
-                                    hw_hit=hw_hit)
-        except Exception as e:             # noqa: BLE001
-            print("[!] 层体检失败：%s" % e, file=sys.stderr)
-
-    hit = next((r for r in rows if r["watermark_id"] == wid), {}) if wid else {}
-
-    # ---- 增强层（image_hwv1）的独立判定 ----
-    # 它不用候选密钥（载荷是本书短 ID），层体检的密钥扫描碰不到它。
-    # 整本扫描命中它 → True；没命中 → 按打标时的同一抽样规则把候选图
-    # 逐张试一遍（老成品没有这一层，全 absent 是正常的，不能标成"被清除"）。
     hw_hit = (ch == "image_hwv1")
     if not hw_hit:
         try:
@@ -478,6 +460,24 @@ def main() -> int:
         except Exception:                      # noqa: BLE001
             pass                               # 检测失败按"未检测"处理
 
+    rep = None
+    if LR is not None:
+        try:
+            # 已命中时层体检只做浅扫：完整再扫一遍等于把时间翻倍，
+            # 而命中的层已经由上面那次扫描给出了结论。
+            rep = LR.analyze_layers(args.epub, keys_list,
+                                    watermark_id=wid,
+                                    max_pages=min(args.max_pages, 4),
+                                    hw_hit=hw_hit)
+        except Exception as e:             # noqa: BLE001
+            print("[!] 层体检失败：%s" % e, file=sys.stderr)
+
+    hit = next((r for r in rows if r["watermark_id"] == wid), {}) if wid else {}
+
+    # ---- 增强层（image_hwv1）的独立判定 ----
+    # 它不用候选密钥（载荷是本书短 ID），层体检的密钥扫描碰不到它。
+    # 整本扫描命中它 → True；没命中 → 按打标时的同一抽样规则把候选图
+    # 逐张试一遍（老成品没有这一层，全 absent 是正常的，不能标成"被清除"）。
     if args.json:
         out = {
             "ok": bool(wid), "watermark_id": wid, "channel": ch,
