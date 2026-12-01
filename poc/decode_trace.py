@@ -236,9 +236,10 @@ def trace_image(path: str, env: dict, rows: list, as_json: bool) -> int:
     layers, wid, chan = [], "", ""
 
     # ① 新增强层（DWT-SVD + tile 冗余 + 多数表决）
+    #    截图场景用 fine=True：粗扫失败后按 ±0.5%/±1% 精扫一遍。
     try:
         import hw_proto as HW                    # noqa: E402
-        w2 = HW.decode_file(path)
+        w2 = HW.decode_file(path, fine=True)
         if w2:
             # 增强层解出的是"短 ID"（10 hex），映射回库里的完整 watermark_id
             full = next((r["watermark_id"] for r in rows
@@ -425,7 +426,7 @@ def main() -> int:
         if full:
             wid = full
 
-    # 7 层体检：**没命中也要做**。
+    # 8 层体检：**没命中也要做**。
     # "抓不到水印"本身需要解释 —— 是本来就没嵌过，还是被对方清干净了？
     # 层报告能区分（cleared vs absent），这直接决定要不要怀疑对方有备而来。 */
     try:
@@ -441,11 +442,41 @@ def main() -> int:
             # 而命中的层已经由上面那次扫描给出了结论。
             rep = LR.analyze_layers(args.epub, keys_list,
                                     watermark_id=wid,
-                                    max_pages=min(args.max_pages, 4))
+                                    max_pages=min(args.max_pages, 4),
+                                    hw_hit=hw_hit)
         except Exception as e:             # noqa: BLE001
             print("[!] 层体检失败：%s" % e, file=sys.stderr)
 
     hit = next((r for r in rows if r["watermark_id"] == wid), {}) if wid else {}
+
+    # ---- 增强层（image_hwv1）的独立判定 ----
+    # 它不用候选密钥（载荷是本书短 ID），层体检的密钥扫描碰不到它。
+    # 整本扫描命中它 → True；没命中 → 按打标时的同一抽样规则把候选图
+    # 逐张试一遍（老成品没有这一层，全 absent 是正常的，不能标成"被清除"）。
+    hw_hit = (ch == "image_hwv1")
+    if not hw_hit:
+        try:
+            import hw_proto as _hw            # noqa: E402
+            import hw_pick as _hp             # noqa: E402
+            import zipfile as _zf             # noqa: E402
+            picked, _meta = _hp.pick_images(args.epub, 10)
+            shorts = {str(r["watermark_id"]).lower() for r in rows}
+            names = [name for name, _why in picked]
+            def _scan(names_list, fine):
+                with _zf.ZipFile(args.epub) as z:
+                    for name in names_list:
+                        try:
+                            s = _hw.decode_bytes(z.read(name), fine=fine)
+                        except Exception:      # noqa: BLE001
+                            continue
+                        if s:
+                            # 解出短 ID 即视为载体存活（库里没这条也不改判）
+                            return True
+                return False
+            # 第一遍粗扫全部候选图；没有就前 4 张精扫（整本逐图精扫太慢）
+            hw_hit = _scan(names, fine=False) or _scan(names[:4], fine=True)
+        except Exception:                      # noqa: BLE001
+            pass                               # 检测失败按"未检测"处理
 
     if args.json:
         out = {
@@ -453,17 +484,6 @@ def main() -> int:
             "qq": hit.get("qq"), "book_id": hit.get("book_id"),
             "batch_id": hit.get("batch_id"),
         }
-        # 增强层命中时，体检报告里没有这一行（它是新层），手工补一条，别让详情空着
-        if ch == "image_hwv1" and wid:
-            out["layers"] = [{
-                "key": "image_hwv1", "group": "图片层", "name": "增强层（抗裁剪）",
-                "carrier": "DWT 低频 + SVD + tile 冗余", "state": "alive",
-                "note": "可解出（截图/缩放/压缩后仍可解）", "trace": "",
-            }] + list(rep.get("layers") or []) if rep else [{
-                "key": "image_hwv1", "group": "图片层", "name": "增强层（抗裁剪）",
-                "carrier": "DWT 低频 + SVD + tile 冗余", "state": "alive",
-                "note": "可解出（截图/缩放/压缩后仍可解）", "trace": "",
-            }]
         if rep:
             out.update({
                 "layers": rep.get("layers"), "summary": rep.get("summary"),
@@ -472,6 +492,17 @@ def main() -> int:
                 "alive": rep.get("alive"), "cleared": rep.get("cleared"),
                 "damaged": rep.get("damaged"), "absent": rep.get("absent"),
             })
+        else:
+            # 没有体检报告时兜底：至少把增强层这一行给出来，
+            # 否则页面标题写 8 层、详情只有一行还缺新层（2026-12-01 反馈）。
+            out["layers"] = [{
+                "key": "image_hwv1", "group": "图片层", "name": "抗裁剪增强层",
+                "carrier": "DWT 低频 + SVD + tile 冗余",
+                "state": "alive" if hw_hit else "absent",
+                "note": "可解出（截图/缩放/压缩后仍可解）" if hw_hit
+                        else "未检出增强层（老成品没有这一层，或图片已被重编码）",
+                "trace": "",
+            }]
         print("TRACE_JSON=" + json.dumps(out, ensure_ascii=False))
         return 0 if wid else 1
 
