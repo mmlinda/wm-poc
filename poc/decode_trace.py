@@ -151,7 +151,7 @@ def narrow_by_title(rows, title: str):
     return (hit, len(hit)) if hit else (rows, 0)
 
 
-def build_keys_list(rows):
+def build_keys_list(rows, group="all"):
     """把库里的记录变成引擎要的候选密钥池。
 
     ⚠ 这里曾经只放 (chaos_seed, chaos_mu) —— 那只是**零宽层**的密钥。
@@ -159,7 +159,9 @@ def build_keys_list(rows):
     channel_key(name) 派生出来的第三组。只喂 chaos 的话，另外六层永远"解不出"，
     层报告会把它们误判成 not_embedded（看起来像"没嵌进去"，其实是没给对钥匙）。
 
-    正确做法：让引擎自己把一条记录的六个通道密钥都展开（WatermarkKeys.all_keys()）。
+    group="all" 展开全部六组（层体检用）；
+    group="zero"/"channels"/"css"/"lsb" 只取对应层需要的那一组，
+    让溯源可以分通道扫描：每个解码器只试自己那一种钥匙，候选量降到 1/6。
     """
     try:
         if TOOL not in sys.path:
@@ -173,13 +175,23 @@ def build_keys_list(rows):
         pairs = []
         if WatermarkKeys is not None and r.get("css_key") and r.get("lsb_key"):
             try:
-                pairs = WatermarkKeys(
+                k = WatermarkKeys(
                     watermark_id=r["watermark_id"],
                     chaos_seed=float(r["chaos_seed"]),
                     chaos_mu=float(r["chaos_mu"]),
                     css_key=r["css_key"],
                     lsb_key=r["lsb_key"],
-                ).all_keys()
+                )
+                if group == "all":
+                    pairs = k.all_keys()
+                elif group == "zero":
+                    pairs = [k.chaos()]
+                elif group == "channels":
+                    pairs = [k.channel_key(c) for c in WatermarkKeys.CHANNELS]
+                elif group == "css":
+                    pairs = [k.css()]
+                elif group == "lsb":
+                    pairs = [k.lsb()]
             except Exception:                         # noqa: BLE001
                 pairs = []
         if not pairs:
@@ -370,8 +382,7 @@ def main() -> int:
         else:
             print("书名「%s」在库里没对上，仍按全部 %d 条试" % (title, len(rows)))
 
-    keys_list = build_keys_list(rows)
-    if not keys_list:
+    if not build_keys_list(rows, "zero"):
         print("记录里没解析出合法密钥", file=sys.stderr)
         return 2
 
@@ -393,17 +404,46 @@ def main() -> int:
     if is_image_file(args.epub):
         return trace_image(args.epub, env, rows, args.json)
 
-    print("用 %d 组候选密钥解码…" % len(keys_list))
+    # 分通道扫描（2026-12-11）：
+    # 库里 1600+ 条记录 × 6 组密钥 = 近 1 万组，全喂给每个层会让图片 DCT
+    # 逐 key × 逐图 × 逐 q 跑满 20 分钟（线上两本书实测被 Actions 取消）。
+    # 每层其实只认自己那组钥匙：零宽=chaos、属性/OPF/ZIP=channel_key、
+    # CSS=css、图片=lsb。按组分开试，单层候选降到 1/6；命中即停。
+    # 本地 30 条记录实测：全量 130s → chaos 26s；跳过图片层后仅 2.3s。
+    stages = (
+        ("zero", 0),          # 零宽层铺在正文页，最便宜、命中率最高
+        ("channels", 0),      # 属性 / OPF / ZIP
+        ("css", 0),           # 样式顺序
+        ("lsb", args.max_images),  # 图片 DCT / 调色板，最贵放最后
+    )
+    group_keys = {}
+    wid = ch = None
+    print("用 %d 条候选记录分通道解码…" % len(rows))
     mark_running()
-    wid, ch = extract_watermark(args.epub, keys_list=keys_list,
-                                max_pages=args.max_pages,
-                                max_images=args.max_images)
+    for group, imgs in stages:
+        kl = build_keys_list(rows, group)
+        group_keys[group] = kl
+        if not kl:
+            continue
+        print("  · %s：%d 组密钥%s" % (group, len(kl), "（跳过图片层）" if not imgs else ""))
+        try:
+            wid, ch = extract_watermark(args.epub, keys_list=kl,
+                                        max_pages=args.max_pages,
+                                        max_images=imgs)
+        except Exception as e:                # noqa: BLE001
+            print("[!] %s 通道解码失败：%s" % (group, e), file=sys.stderr)
+            wid, ch = None, None
+        if wid:
+            break
+
     # 增强层解出的是 "WM-短码"（没有后缀签名段），按前缀映射回库里的完整 ID
     if wid and wid.count("-") == 1:
         full = next((r["watermark_id"] for r in rows
                      if wid.split("-")[1].lower() in str(r["watermark_id"]).lower()), "")
         if full:
             wid = full
+
+    hit = next((r for r in rows if r["watermark_id"] == wid), {}) if wid else {}
 
     # 7 层体检：**没命中也要做**。
     # "抓不到水印"本身需要解释 —— 是本来就没嵌过，还是被对方清干净了？
@@ -417,13 +457,27 @@ def main() -> int:
     rep = None
     if LR is not None:
         try:
-            rep = LR.analyze_layers(args.epub, keys_list,
+            # 命中后只认这一条记录的 6 组钥匙：层体检本来就按 watermark_id
+            # 过滤结果，喂别人的钥匙只会把耗时乘几千倍。
+            rep_keys = build_keys_list([hit], "all") if hit else []
+            if not rep_keys:
+                seen, rep_keys = set(), []
+                for kl in group_keys.values():
+                    for p in kl:
+                        if p not in seen:
+                            seen.add(p)
+                            rep_keys.append(p)
+            # 层体检默认扫整个候选图池；这里按 --max-images 封顶，
+            # 否则未命中时它自己就能把 Actions 跑到 20 分钟。
+            base_pool = getattr(LR, "scan_pool", None)
+            if base_pool is not None:
+                cap = max(2, args.max_images)
+                LR.scan_pool = lambda work, _base=base_pool, _cap=cap: min(_cap, _base(work))
+            rep = LR.analyze_layers(args.epub, rep_keys,
                                     watermark_id=wid,
                                     max_pages=min(args.max_pages, 4))
         except Exception as e:             # noqa: BLE001
             print("[!] 层体检失败：%s" % e, file=sys.stderr)
-
-    hit = next((r for r in rows if r["watermark_id"] == wid), {}) if wid else {}
 
     if args.json:
         out = {
