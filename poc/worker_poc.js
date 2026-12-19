@@ -435,6 +435,49 @@ function daysLeft(iso) {
   return Math.floor((d.getTime() - Date.now()) / 86400000);
 }
 
+/* 2026-12-19：蓝奏云 Cookie 存活检测（网盘备用链接依赖）。
+ * Cookie 有期限（浏览器会话/数月），过期后网盘上传会静默失败（回调 failed）；
+ * 体检这里主动打一次 doupload task=5：zt==1 = 有登录态。
+ * Cookie 来自 Worker env.LANZOU_COOKIE（与 GitHub Secrets 里那份同值）。 */
+async function checkLanzou(env) {
+  const raw = env.LANZOU_COOKIE || "";
+  if (!raw) {
+    return { status: "warn",
+             detail: "没配 LANZOU_COOKIE（Worker env）：网盘上传/分享照常（用 GitHub Secrets），但体检无法检测存活。" +
+                     "在 poc/.env.poc 加一行 LANZOU_COOKIE=… 再部署即可纳入检测" };
+  }
+  const ck = {};
+  for (const part of String(raw).replace(/\r?\n/g, "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) ck[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  if (!ck.ylogin || !ck.phpdisk_info) {
+    return { status: "fail", detail: "LANZOU_COOKIE 缺 ylogin 或 phpdisk_info（复制不完整，重新复制整串 Cookie）" };
+  }
+  try {
+    const r = await depFetch("https://pc.woozooo.com/doupload.php", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Cookie": "ylogin=" + ck.ylogin + "; phpdisk_info=" + ck.phpdisk_info,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://pc.woozooo.com/mydisk.php",
+      },
+      body: "task=5&folder_id=-1&pg=1",
+    }, 8000);
+    if (!r.ok) return { status: "warn", detail: "蓝奏返回 HTTP " + r.status };
+    const j = await r.json().catch(() => null);
+    if (j && String(j.zt) === "1") {
+      return { status: "ok", detail: "Cookie 有效（已登录 · 网盘上传/分享可用）· 建议每 1~2 个月重新复制一次" };
+    }
+    return { status: "fail",
+             detail: "蓝奏 Cookie 已失效（未登录）：浏览器重新登录 → 复制 Cookie → 同时更新 GitHub Secrets 与 Worker env 的 LANZOU_COOKIE" };
+  } catch (e) {
+    return { status: "warn", detail: "探测超时/网络异常：" + String((e && e.message) || e).slice(0, 80) };
+  }
+}
+
 async function checkGithub(env) {
   const pat = env.GH_PAT || "";
   if (!pat) return { status: "fail", detail: "没配 GH_PAT：批量打标与云端溯源都跑不了" };
@@ -575,6 +618,7 @@ async function depsReport(env, originHint) {
     catch (e) { push(id, name, { status: "fail", detail: String((e && e.message) || e).slice(0, 120) }); }
   };
   await safe("github", "GitHub（打标 / 云端溯源）", checkGithub);
+  await safe("lanzou", "蓝奏云网盘（网盘备用链接）", checkLanzou);
   await safe("cloudflare", "Cloudflare（部署 / R2 / KV）", checkCloudflare);
   await safe("turso", "Turso（数据库）", checkTurso);
   for (const x of await checkMail(env).catch((e) => [{ id: "mail", name: "邮件通道",
@@ -11494,8 +11538,8 @@ export default {
             [row.admin_id, row.book_id, row.qq]))[0];
           key = f && f.r2_key ? String(f.r2_key) : "";
           if (key) {
-            const tk = await makeToken(env, "book", key, 1800);
-            dl = `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(key)}&t=${encodeURIComponent(tk)}`;
+            const tk = await makeToken(env, "netdiskdl", key, 1800);
+            dl = `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(key)}&t=${encodeURIComponent(tk)}&nd=1`;
           }
         }
         return j({ ok: true, id: row.id, status: row.status, filename: row.filename,
@@ -11560,15 +11604,21 @@ export default {
         const key = url.searchParams.get("k") || "";
         const tok = url.searchParams.get("t") || "";
         if (!key) return new Response("bad key", { status: 400 });
+        /* 2026-12-19：网盘上传是**内部流程**（Actions 拉成品传蓝奏），不是读者下载。
+         * 读者走 /dl 要过"分享窗口/黑名单"校验；Actions 没有管理员身份，窗口关了就 410。
+         * nd=1 + 专用 purpose=netdiskdl（只有 Worker 内部能签）→ 校验签名后直接放行，
+         * 不进读者那套窗口判断。 */
+        const isNd = url.searchParams.get("nd") === "1";
         // scope 必须是这个 key：签名只对这一个对象有效，改 k 就 403
-        const t = await checkToken(env, tok, "book", key);
+        const t = isNd ? await checkToken(env, tok, "netdiskdl", key)
+                       : await checkToken(env, tok, "book", key);
         if (!t.ok) return new Response("forbidden", { status: 403 });
 
         /* 分享窗口二次校验：链接 5 分钟有效，正好跨过"截止时刻"。
          * 母本（books/ 前缀）不校验 —— 那是 Actions 拉去打标用的，和对外分享无关。 */
         let dlName = (key.split("/").pop() || "book.epub");
         let win = null;
-        if (!key.startsWith("books/")) {
+        if (!isNd && !key.startsWith("books/")) {
           win = rowsToObjs(await sql(env,
             `SELECT b.id AS book_id, b.admin_id, b.share_status, b.title, f.qq, f.version_id,
                     v.filename AS ver_filename, v.label AS ver_label,
