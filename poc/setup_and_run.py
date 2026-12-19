@@ -49,7 +49,10 @@ WORKER_JS = os.path.join(HERE, "worker_poc.js")
 SCHEMA_SQL = os.path.join(HERE, "schema.sql")
 APP_PY = os.path.join(ROOT, "wm-portal", "app.py")
 
-UA = "wm-poc-setup/1.0"
+# ⚠️ 必须用浏览器 UA：Cloudflare 从 2026-11-30 起会直接掐断自定义 UA 的 API 请求
+# （表现为 RemoteDisconnected / EOF occurred in violation of protocol，而 curl 直连正常）。
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 RESULTS = []          # [(step, ok, detail)]
 
 
@@ -109,15 +112,22 @@ def http(method, url, headers=None, body=None, timeout=30, follow=True):
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=ctx),
         *([] if follow else [urllib.request.HTTPRedirectHandler()]))
-    try:
-        with opener.open(req, timeout=timeout) as r:
-            return r.status, dict(r.headers), r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers or {}), e.read()
-    except urllib.error.URLError as e:
-        return 0, {}, str(e.reason).encode()
-    except (socket.timeout, TimeoutError):
-        return 0, {}, b"timeout"
+    # CF 边缘偶发直接掐连接（RemoteDisconnected / EOF）：重试 3 次，退避 1.5s/4s
+    last = None
+    for attempt in range(3):
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers or {}), e.read()
+        except Exception as e:                      # URLError / RemoteDisconnected / ssl
+            last = e
+            if attempt < 2:
+                time.sleep(1.5 if attempt == 0 else 4.0)
+                continue
+    if isinstance(last, urllib.error.URLError):
+        return 0, {}, str(last.reason).encode()
+    return 0, {}, str(last or "network error").encode()
 
 
 def jload(b, default=None):
@@ -471,6 +481,8 @@ SYNC_FILES = [
     (".github/workflows/trace_poc.yml", "trace_poc.yml"),   # 云端溯源解码
     ("poc/decode_trace.py", "decode_trace.py"),             # 解码脚本（Actions 里跑）
     ("poc/trace_post.py", "trace_post.py"),                 # 结果回写
+    (".github/workflows/netdisk.yml", "netdisk.yml"),       # 网盘备用链接（蓝奏云）
+    ("poc/netdisk_lanzou.py", "netdisk_lanzou.py"),         # 网盘上传/删除脚本
 ]
 
 
@@ -631,32 +643,63 @@ def check_cf(env_):
 
 
 # ============================================================== Worker 部署
+def _kv_find(env_, title):
+    """按标题找 KV 命名空间，翻完所有页（CF 默认 20/页，per_page 最大 100）。"""
+    acc = env_["CF_ACCOUNT_ID"]
+    page = 1
+    while page <= 20:
+        st, _h, b = cf_api(env_, "GET",
+            "/accounts/%s/storage/kv/namespaces?per_page=100&page=%d" % (acc, page))
+        d = jload(b, {}) or {}
+        if st != 200:
+            return None
+        for ns in (d.get("result") or []):
+            if ns.get("title") == title:
+                return ns["id"]
+        info = d.get("result_info") or {}
+        if page >= int(info.get("total_pages") or 1):
+            break
+        page += 1
+    return None
+
+
 def cf_kv_namespace(env_, title="wm_poc_kv"):
     acc = env_["CF_ACCOUNT_ID"]
-    st, _h, b = cf_api(env_, "GET", "/accounts/%s/storage/kv/namespaces?per_page=100" % acc)
-    d = jload(b, {}) or {}
-    for ns in (d.get("result") or []):
-        if ns.get("title") == title:
-            return ns["id"]
+    hit = _kv_find(env_, title)
+    if hit:
+        return hit
     st, _h, b = cf_api(env_, "POST", "/accounts/%s/storage/kv/namespaces" % acc, {"title": title})
     d = jload(b, {}) or {}
-    if st not in (200, 201) or not d.get("success"):
-        raise RuntimeError("建 KV 命名空间失败：%s" % str(d.get("errors"))[:200])
-    return d["result"]["id"]
+    if st in (200, 201) and d.get("success"):
+        return d["result"]["id"]
+    # 10014：同名已存在 —— 常见于"列表接口没翻到/权限受限"，回查一次再报错
+    errs = str(d.get("errors"))[:200]
+    hit = _kv_find(env_, title)
+    if hit:
+        return hit
+    raise RuntimeError("建 KV 命名空间失败（已有同名但查不到，请到 Cloudflare 面板确认 CF_ACCOUNT_ID 是否正确）：%s" % errs)
 
 
 def cf_worker_subdomain(env_):
     acc = env_["CF_ACCOUNT_ID"]
-    st, _h, b = cf_api(env_, "GET", "/accounts/%s/workers/subdomain" % acc)
+    try:
+        st, _h, b = cf_api(env_, "GET", "/accounts/%s/workers/subdomain" % acc)
+    except Exception:
+        # 这个接口只用来拼 workers.dev 域名；自定义域已绑定时完全不需要它，
+        # 不能因为 CF 偶发掐连接就让整次部署失败。
+        return ""
     d = jload(b, {}) or {}
     sub = (d.get("result") or {}).get("subdomain")
     if sub:
         return sub
     # 没开通就尝试注册一个（失败不影响：用户可手动开）
     name = re.sub(r"[^a-z0-9-]", "", (env_.get("GH_REPO", "wm").split("/")[0] or "wm").lower())[:20] + "-wm"
-    st, _h, b = cf_api(env_, "PUT", "/accounts/%s/workers/subdomain" % acc, {"subdomain": name})
-    d = jload(b, {}) or {}
-    return (d.get("result") or {}).get("subdomain") or ""
+    try:
+        st, _h, b = cf_api(env_, "PUT", "/accounts/%s/workers/subdomain" % acc, {"subdomain": name})
+        d = jload(b, {}) or {}
+        return (d.get("result") or {}).get("subdomain") or ""
+    except Exception:
+        return ""
 
 
 def _multipart(fields):
@@ -712,6 +755,27 @@ def deploy_worker(env_, name="wm-poc"):
         "RETENTION_HOURS": env_.get("RETENTION_HOURS") or "72",
         "ALERT_WEBHOOK": env_.get("ALERT_WEBHOOK") or "",
         "ALLOW_INJECT": env_.get("ALLOW_INJECT") or "1",                # PoC 默认开（生产必须关）
+        # 邮件通道：发件人不是密钥，放普通变量便于面板核对；key 走 Secrets
+        "RESEND_FROM": env_.get("RESEND_FROM") or "",
+        "BREVO_FROM": env_.get("BREVO_FROM") or "",
+        "SENDPULSE_ID": env_.get("SENDPULSE_ID") or "",
+        "SENDPULSE_FROM": env_.get("SENDPULSE_FROM") or "",
+        "SMTP2GO_FROM": env_.get("SMTP2GO_FROM") or "",
+        "MAIL_MOCK": env_.get("MAIL_MOCK") or "0",
+        "MAIL_LIMITS": env_.get("MAIL_LIMITS") or "",
+        "OTP_PER_DAY": env_.get("OTP_PER_DAY") or "3",
+        "OTP_TTL_MIN": env_.get("OTP_TTL_MIN") or "15",
+        "OTP_COOLDOWN_SEC": env_.get("OTP_COOLDOWN_SEC") or "60",
+        "OTP_PER_IP_DAY": env_.get("OTP_PER_IP_DAY") or "10",
+        "OTP_PER_BOOK_DAY": env_.get("OTP_PER_BOOK_DAY") or "300",
+        "IP_SALT": env_.get("IP_SALT") or "",
+        "UI_CODES_V2": env_.get("UI_CODES_V2") or "1",   # 发码中心 v2 灰度开关（0=回旧版）
+        # GitHub 不通过 API 暴露 PAT 到期日，只能人工登记，依赖体检据此倒计时
+        # 这个日期不是密钥，写死兜底：.env 里丢了也不会又变成"到期日未知"
+        "GH_PAT_EXPIRES": env_.get("GH_PAT_EXPIRES") or "2027-11-22",
+        # 单图溯源里"老通道"逐条试密钥很慢，给个硬预算，别让一单跑十分钟
+        # 0 = 不熔断：溯源低频但关键，宁可跑十几分钟也要穷举完（2026-11-29 决定）
+        "IMG_DECODE_SECONDS": env_.get("IMG_DECODE_SECONDS") or "0",
     }
     for k, v in extra_vars.items():
         bindings.append({"type": "plain_text", "name": k, "text": str(v)})
@@ -742,6 +806,12 @@ def deploy_worker(env_, name="wm-poc"):
         "POC_DB_KEY": env_.get("POC_DB_KEY", ""),
         "WATCHDOG_TOKEN": env_.get("WATCHDOG_TOKEN", ""),   # 看门狗 / 清理接口的令牌
         "ADMIN_PASS": env_.get("ADMIN_PASS", ""),          # 管理员登录口令（管理端 + /api/wm/jobs）
+        # 四家邮件服务商的 API Key（只在 Secrets 里，别进普通变量）
+        "RESEND_API_KEY": env_.get("RESEND_API_KEY", ""),
+        "BREVO_API_KEY": env_.get("BREVO_API_KEY", ""),
+        "SENDPULSE_SECRET": env_.get("SENDPULSE_SECRET", ""),
+        "SENDPULSE_API_KEY": env_.get("SENDPULSE_API_KEY", ""),   # 新版单 key（优先于 ID+SECRET）
+        "SMTP2GO_API_KEY": env_.get("SMTP2GO_API_KEY", ""),
     }
     failed = []
     for k, v in secrets.items():
@@ -796,12 +866,19 @@ def deploy_worker(env_, name="wm-poc"):
 
 # ============================================================== .env.poc
 SECRET_KEYS = {"TURSO_TOKEN", "GH_PAT", "R2_AK", "R2_SK", "CF_API_TOKEN", "WATCHDOG_TOKEN",
-               "CB_SECRET", "DL_SECRET", "POC_SERVER_SECRET", "POC_DB_KEY", "ADMIN_PASS"}
+               "CB_SECRET", "DL_SECRET", "POC_SERVER_SECRET", "POC_DB_KEY", "ADMIN_PASS",
+               "RESEND_API_KEY", "BREVO_API_KEY", "SENDPULSE_SECRET", "SENDPULSE_API_KEY",
+               "SMTP2GO_API_KEY"}
 # 影响 Worker 行为的配置项：任何一个变了就必须重新部署，否则"我明明改了配额却没用"
 DEPLOY_KEYS = ["PUBLIC_HOST", "R2_QUOTA_LIMIT", "RETENTION_HOURS", "ALERT_WEBHOOK", "ALLOW_INJECT",
                "WATCHDOG_TOKEN", "CB_SECRET", "DL_SECRET", "GH_REPO", "WF_FILE", "TRACE_WF", "GH_REF",
                "TURSO_URL", "TURSO_TOKEN", "GH_PAT", "POC_SERVER_SECRET", "POC_DB_KEY",
-               "ADMIN_PASS", "CLAIM_REQUIRE_CODE"]
+               "ADMIN_PASS", "CLAIM_REQUIRE_CODE",
+               "RESEND_API_KEY", "RESEND_FROM", "BREVO_API_KEY", "BREVO_FROM",
+               "SENDPULSE_ID", "SENDPULSE_SECRET", "SENDPULSE_API_KEY", "SENDPULSE_FROM",
+               "SMTP2GO_API_KEY", "SMTP2GO_FROM", "MAIL_MOCK", "MAIL_LIMITS",
+               "OTP_PER_DAY", "OTP_TTL_MIN", "OTP_COOLDOWN_SEC", "OTP_PER_IP_DAY",
+               "OTP_PER_BOOK_DAY", "IP_SALT"]
 
 
 def deploy_sig(env_):
@@ -818,9 +895,16 @@ ALL_KEYS = ["TURSO_URL", "TURSO_TOKEN", "GH_REPO", "GH_PAT", "WF_FILE", "TRACE_W
             # 下次 deploy 又回落到 72h/8GiB，而人以为是自己设的值）
             "R2_QUOTA_LIMIT", "RETENTION_HOURS", "ALERT_WEBHOOK", "ALLOW_INJECT",
             "WATCHDOG_TOKEN",
+            # 邮件通道（save_env 会过滤未列出的键）
+            "RESEND_API_KEY", "RESEND_FROM", "BREVO_API_KEY", "BREVO_FROM",
+            # SENDPULSE_API_KEY：新版控制台的单 key（直接用，不用换 OAuth token）
+            "SENDPULSE_ID", "SENDPULSE_SECRET", "SENDPULSE_API_KEY", "SENDPULSE_FROM",
+            "SMTP2GO_API_KEY", "SMTP2GO_FROM", "MAIL_MOCK", "MAIL_LIMITS",
+            "OTP_PER_DAY", "OTP_TTL_MIN", "OTP_COOLDOWN_SEC", "OTP_PER_IP_DAY",
+            "OTP_PER_BOOK_DAY", "IP_SALT", "UI_CODES_V2",   # 发码中心 v2 灰度：0=退回旧两面板
             "CB_SECRET", "DL_SECRET", "POC_SERVER_SECRET", "POC_DB_KEY",
             # 管理员口令 + 领取是否强制取件码：也是"改了必须重部署"的项
-            "ADMIN_PASS", "CLAIM_REQUIRE_CODE"]
+            "ADMIN_PASS", "CLAIM_REQUIRE_CODE", "UI_CODES_V2"]
 
 
 def load_env():
