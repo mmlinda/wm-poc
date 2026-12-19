@@ -450,3 +450,25 @@ VALUES (1, 'poc', 'x', 'owner', 'tok-poc', 'claim-poc');
 -- （真实踩过：Turso 上只跑了 admin 那条，/api/wm/jobs 直接 500 FOREIGN KEY constraint failed）
 INSERT OR IGNORE INTO books(id, admin_id, title, r2_key, size)
 VALUES (1, 1, 'PoC 母本', 'books/1/1.epub', 0);
+
+/* 2026-12-19 网盘备用链接（蓝奏云，GitHub Actions 临时上传/删除） */
+CREATE TABLE IF NOT EXISTS netdisk_shares (
+  id TEXT PRIMARY KEY,
+  admin_id INTEGER NOT NULL,
+  book_id INTEGER NOT NULL,
+  qq TEXT NOT NULL,
+  version_id INTEGER,
+  filename TEXT,
+  size INTEGER DEFAULT 0,
+  provider TEXT DEFAULT 'lanzou',
+  remote_id TEXT,
+  share_url TEXT,
+  share_pwd TEXT,
+  expires_at TEXT,
+  status TEXT DEFAULT 'pending',
+  error TEXT,
+  created_at TEXT,
+  updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_nd_book ON netdisk_shares(admin_id, book_id, qq);
+CREATE INDEX IF NOT EXISTS ix_nd_exp ON netdisk_shares(status, expires_at);
