@@ -1,0 +1,59 @@
+# 网盘备用链接（蓝奏云）—— GitHub Actions 临时执行，零常驻服务器
+#
+# 触发方式：
+#   1) 运营在管理端点【网盘分享】→ Worker dispatch 本 workflow（inputs 带 id/cb/mode）
+#   2) 每天 UTC 03:00 定时清理过期分享（删蓝奏文件，让链接失效）
+#
+# 需要的 Secrets（仓库 Settings → Secrets and variables → Actions）：
+#   LANZOU_USER   蓝奏云小号账号（邮箱/手机号）
+#   LANZOU_PASS   蓝奏云小号密码
+#   WATCHDOG_TOKEN   Worker 的 env.WATCHDOG_TOKEN（定时清理鉴权用）
+#   GH_PAT / GH_REPO 等已有 Secrets 本 workflow 不需要；只读本脚本用到的
+
+name: netdisk
+
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: "netdisk_shares.id"
+        required: true
+      cb:
+        description: "回调令牌（Worker 签发，scope=netdisk）"
+        required: true
+      worker:
+        description: "Worker 基址"
+        required: true
+      mode:
+        description: "upload / delete"
+        required: false
+        default: "upload"
+  schedule:
+    - cron: "0 3 * * *"   # 每天 03:00 UTC = 北京时间 11:00 清理过期
+
+jobs:
+  netdisk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install --quiet requests lanzou-api
+      - name: Run netdisk
+        env:
+          ND_WORKER: ${{ inputs.worker }}
+          ND_ID: ${{ inputs.id }}
+          ND_CB: ${{ inputs.cb }}
+          ND_MODE: ${{ inputs.mode }}
+          LANZOU_USER: ${{ secrets.LANZOU_USER }}
+          LANZOU_PASS: ${{ secrets.LANZOU_PASS }}
+          WATCHDOG_TOKEN: ${{ secrets.WATCHDOG_TOKEN }}
+        run: |
+          if [ -z "$ND_ID" ]; then
+            # schedule 触发：inputs 为空，补上 Worker 基址
+            export ND_WORKER="https://xiuxiu-administrator.0668899.xyz"
+          fi
+          python poc/netdisk_lanzou.py
