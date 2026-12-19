@@ -168,16 +168,33 @@ function rec(name, ok, msEl, note) {
 const assert = (cond, msg) => { if (!cond) throw new Error("断言失败：" + msg); };
 
 /* ---------------- 准备数据（直接写 mock Turso 的 SQLite） ---------------- */
+/* mock_turso 的 /v2/pipeline 要求带 type 的具名参数；夹具里两种写法都有，统一在这里归一化，
+ * 避免新增用例传裸整数把 mock 打挂（真实 Turso 也能吃具名参数）。 */
+const sqlArg = (a) => {
+  if (a && typeof a === "object" && "type" in a) return a;
+  if (a === null || a === undefined) return { type: "null", value: null };
+  if (typeof a === "number") {
+    return { type: Number.isInteger(a) ? "integer" : "real", value: String(a) };
+  }
+  if (typeof a === "boolean") return { type: "integer", value: a ? "1" : "0" };
+  return { type: "text", value: String(a) };
+};
 async function bootSql(q, args = []) {
   const r = await realFetch(TURSO + "/v2/pipeline", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: "Bearer x" },
-    body: JSON.stringify({ requests: [{ type: "execute", stmt: { sql: q, args } }, { type: "close" }] }),
+    body: JSON.stringify({ requests: [{ type: "execute",
+      stmt: { sql: q, args: args.map(sqlArg) } }, { type: "close" }] }),
   });
   const d = await r.json();
   const first = d.results?.[0];
   if (first?.type === "error") throw new Error(first.error.message);
   return d;
+}
+async function sqlVal(q, args = []) {
+  const d = await bootSql(q, args);
+  const v = d.results?.[0]?.response?.result?.rows?.[0]?.[0];
+  return v && typeof v === "object" && "value" in v ? v.value : v;
 }
 
 console.log("== 本地闭环（mock Turso + 假 R2/GitHub）==");
@@ -326,6 +343,13 @@ const dlUrl = r.data.url.replace("https://poc.local", "");
 r = await call("GET", dlUrl);
 const FULL = r.data._bytes;
 rec("   下载（token → R2）", r.status === 200 && FULL > 0, r.ms, `${FULL} bytes`);
+
+/* 差异化下载策略①：Content-Disposition 必须是严格 RFC 5987。
+ * 整段只能出现 attr-char / %XX —— 原始中文、【】或引号都说明编码没做严格。 */
+const cd = r.headers.get("content-disposition") || "";
+rec("   RFC5987 头（ASCII 兜底 + 完整中文名）",
+  /^attachment; filename="book\.epub"; filename\*=UTF-8''[A-Za-z0-9%.~_!$-]+$/.test(cd),
+  undefined, cd.slice(0, 100));
 
 /* Range：前端分片并发就靠这个，不带 Range 的老调用行为必须不变 */
 r = await call("GET", dlUrl, null, { Range: "bytes=0-99" });
@@ -951,6 +975,49 @@ rec("   水印记录仍可查（书删了溯源不断）", r.data.ok === true, r
     (r.status === 200 || r.status === 202 ||
      (r.status === 409 && r.data.code === "NOT_READY")), undefined,
     `HTTP ${r.status} ${r.data.code || ""}`);
+
+  /* 2026-12-11 D3：删组时同步清掉 books.share_scope 里的 gid，避免书被锁死。 */
+  await call("POST", "/api/admin/groups", { name: "T删组测试" });
+  const gd = Number((await call("GET", "/api/admin/groups")).data.groups
+    .filter((x) => x.name === "T删组测试")[0].id);
+  await call("POST", "/api/admin/share",
+    { book_id: BID, status: "open", scope: { groups: [gd], qqs: [] } });
+  const delRes = await call("DELETE", "/api/admin/groups/" + gd);
+  const scopeAfter = String((await bootSql(
+    "SELECT share_scope FROM books WHERE id=" + BID
+  )).results?.[0]?.response?.result?.rows?.[0]?.[0]?.value ?? "null");
+  /* 2026-12-12 第三轮 P1-1：清空后必须改写 only_marked:true，**不能写 NULL**。
+   * NULL 在 claimGate 里 = 不限制 → 只发给某组的书删组后组外谁来都能领（外流）。
+   * 这里同时守住"不再变 NULL"和"返回 locked 让前端提示"。 */
+  rec("㊷ 删组：清空后改为仅限已打标（绝不写 NULL=全员可领）",
+    delRes.data.ok && delRes.data.cleaned >= 1 && delRes.data.locked >= 1 &&
+    /"only_marked":\s*true/.test(scopeAfter) && scopeAfter !== "null",
+    undefined, `cleaned=${delRes.data.cleaned} locked=${delRes.data.locked} scope=${scopeAfter}`);
+
+  /* 2026-12-12 第 5 条：交付状态要显示"范围内还没发码的人"，而不是只有已发码的那几个。
+   * 造 1 个组 3 人、书范围=该组、只给 1 个 QQ 发码，接口应回 3 行（2 行 no_code）。 */
+  await call("POST", "/api/admin/groups", { name: "T范围五人" });
+  const g5 = Number((await call("GET", "/api/admin/groups")).data.groups
+    .filter((x) => x.name === "T范围五人")[0].id);
+  /* 用独立 QQ 段，别碰 123450501（㉓ 短链测试用），否则跨书搜索结果会串。 */
+  const scopeQqs = ["123450781", "123450782", "123450783"];
+  await call("POST", `/api/admin/groups/${g5}/members`, { qqs: scopeQqs });
+  await call("POST", "/api/admin/share",
+    { book_id: BID, status: "open", scope: { groups: [g5], qqs: [] } });
+  await call("POST", "/api/admin/codes", { book_id: BID, qqs: [scopeQqs[0]] });
+  const cv = await call("GET", "/api/admin/codes?book_id=" + BID + "&limit=500");
+  const rows5 = (cv.data || {}).codes || [];
+  const pend = rows5.filter((x) => x.no_code).map((x) => String(x.qq));
+  const coded = rows5.filter((x) => !x.no_code).map((x) => String(x.qq));
+  rec("㊷ 范围 3 人只发 1 码 → 列表仍显示全部 3 人（2 人标未发码）",
+    rows5.length >= 3 && coded.includes(scopeQqs[0]) &&
+    scopeQqs.slice(1).every((q) => pend.includes(q)) &&
+    Number(cv.data.scope_pending) >= 2,
+    undefined, `rows=${rows5.length} coded=${coded.length} pending=${pend.length} scopeN=${cv.data.scope_qq_n}`);
+  await call("DELETE", "/api/admin/groups/" + g5);
+  /* 清干净这段造的码与范围，避免污染后面的码表断言 */
+  await bootSql("DELETE FROM claim_codes WHERE qq IN ('123450781','123450782','123450783')");
+  await bootSql("UPDATE books SET share_scope=NULL WHERE id=" + BID);
 }
 
 /* ---------------- ㉒ 溯源：云端解码 + 一次性回调 token ---------------- */
@@ -995,6 +1062,23 @@ rec("   水印记录仍可查（书删了溯源不断）", r.data.ok === true, r
     body: JSON.stringify({ job_id: d.job_id, ok: true, result: {} }),
   }), env);
   rec("㉒ 伪造 trace token 被拒（401）", bad.status === 401, undefined, `HTTP ${bad.status}`);
+
+  /* 2026-12-11：溯源书名符号一个字符都不能动（【】《》· 空格 emoji 全保留）。
+   * 旧实现把显示名和 R2 key 共用一个被清洗的 safe，符号全变下划线。 */
+  const specialName = "【帝师·系统】荼蓠 休休 (完结版)📖.epub";
+  const req2 = new Request("https://poc.local/api/admin/trace/upload?filename="
+    + encodeURIComponent(specialName) + "&note=符号保真", {
+    method: "POST",
+    headers: { "X-Admin-Pass": env.ADMIN_PASS, "Content-Type": "application/epub+zip",
+               "X-File-Size": String(fake.length) },
+    body: fake,
+  });
+  const d2 = await (await worker.fetch(req2, env)).json();
+  const tj2 = (((await call("GET", "/api/admin/trace/jobs/" + d2.job_id)).data || {}).job) || {};
+  rec("㉒ 溯源书名符号原样保留（一个字符不动）",
+    d2.filename === specialName && tj2.filename === specialName,
+    undefined, `resp=${JSON.stringify(d2.filename)} db=${JSON.stringify(tj2.filename)}`);
+  await call("DELETE", "/api/admin/trace/jobs/" + d2.job_id);
 }
 
 /* ---------------- ㉓ 动态短链 + 领取状态 ---------------- */
@@ -1068,12 +1152,12 @@ rec("   水印记录仍可查（书删了溯源不断）", r.data.ok === true, r
   const cc = (await call("GET", "/api/admin/codes?book_id=50&q=123450501")).data.codes[0];
   rec("㉓ 码表状态=已下载 1 次", cc.state === "已下载 1 次", undefined, cc.state);
 
-  // 清空账本 → 未下载（book_id 口径：成品在、当前窗口零下载）
-  // 2026-12-01 起码表按书计算状态：ready>0 且本书没用过次数 = "未下载"；
-  // "已校验未下载" 是不传 book_id 的全局口径。
+  // 清空账本 → 未下载
+  // 2026-12-13 起统一全局口径（码一人一码全站通用，状态按这个人真实统计）：
+  // 有成品、本书零下载、校验过 → "已校验未下载"。以前按书口径回 "未下载"。
   await bootSql("DELETE FROM code_uses WHERE code_id IN (SELECT id FROM claim_codes WHERE book_id=50)");
   const cc2 = (await call("GET", "/api/admin/codes?book_id=50&q=123450501")).data.codes[0];
-  rec("㉓ 码表状态=未下载（按书口径）", cc2.state === "未下载", undefined,
+  rec("㉓ 码表状态=已校验未下载（全局口径）", cc2.state === "已校验未下载", undefined,
     `${cc2.state} (verify=${cc2.verify_count})`);
 
   // 分享设置能存 link_ttl
@@ -1316,6 +1400,36 @@ async function getText(path) {
   await worker.fetch(new Request("https://poc.local" + dl2, { headers: { Range: "bytes=0-1" } }), env);
   const n2 = await cnt();
   rec("㉗ 真下载第一段才扣 1 次", n2 === 1, undefined, `${n1} → ${n2}`);
+
+  /* 2026-12-11 D1/D2/D4：成品下载的 c 必须存在且归属本文件领取人。 */
+  const dlNoC = dl2.replace(/&c=\d+/, "");              // 去掉 c
+  const otherQq = "123450905";
+  await bootSql("INSERT OR REPLACE INTO claim_codes(admin_id,book_id,qq,code,status,max_uses)" +
+                " VALUES(1,1,?,'OTHER905','active',10)", [{ type: "text", value: otherQq }]);
+  const otherId = Number((await bootSql(
+    "SELECT id FROM claim_codes WHERE qq='123450905'"
+  )).results?.[0]?.response?.result?.rows?.[0]?.[0]?.value || 0);
+  const dlOtherC = dl2.replace(/&c=\d+/, "&c=" + otherId);  // 改成别人的 c
+  const dlBadC = dl2.replace(/&c=\d+/, "&c=99999999");      // 不存在的 c
+  const stNoC = (await worker.fetch(new Request("https://poc.local" + dlNoC,
+    { headers: { Range: "bytes=0-1" } }), env)).status;
+  const stOther = (await worker.fetch(new Request("https://poc.local" + dlOtherC,
+    { headers: { Range: "bytes=0-1" } }), env)).status;
+  const stBad = (await worker.fetch(new Request("https://poc.local" + dlBadC,
+    { headers: { Range: "bytes=0-1" } }), env)).status;
+  const n3 = await cnt();
+  rec("㊷ D1/D2/D4：去 c / 改 c / 无效 c 均 403 且不扣次",
+    stNoC === 403 && stOther === 403 && stBad === 403 && n3 === n2,
+    undefined, `noC=${stNoC} other=${stOther} bad=${stBad} uses ${n2}→${n3}`);
+
+  /* 2026-12-12 第三轮 P1-2（TOCTOU）：码作废后，已发出的 /dl 链接必须 410，不再扣次 */
+  await call("PATCH", "/api/admin/codes/" + Number(c904.id), { status: "revoked" });
+  const stRev = (await worker.fetch(new Request("https://poc.local" + dl2,
+    { headers: { Range: "bytes=0-1" } }), env)).status;
+  const n4 = await cnt();
+  rec("㊷ 码作废后旧 /dl 链接 410（不再能下、不扣次）",
+    stRev === 410 && n4 === n3, undefined, `status=${stRev} uses ${n3}→${n4}`);
+  await call("PATCH", "/api/admin/codes/" + Number(c904.id), { status: "active" });
 
 /* ---------------- ㉘ 文件名规则：母本名 + 时间戳，不加 v1/v2 ---------------- */
 {
@@ -2117,6 +2231,250 @@ async function getText(path) {
     /"Content-Disposition":\s*`attachment;/.test(src),
     undefined, "blob 分支已绕过");
 
+  // 7e. 浏览器端脚本必须可解析：homePage 是模板字符串，反斜杠少了会让整页卡死
+  const pubPage = await getText("/");
+  const pubScript = (pubPage.text.match(/<script>([\s\S]*?)<\/script>/) || [])[1] || "";
+  let pubJsOk = false;
+  try { new Function(pubScript); pubJsOk = pubScript.length > 1000; } catch (e) {}
+  rec("㊷ 领取页主脚本可解析（不会卡在读分享信息）", pubJsOk, undefined,
+    pubJsOk ? `bytes=${pubScript.length}` : "脚本语法错误");
+
+  // 7f. 重新统计容量入口移到工作台（运营 2026-12-06 反馈）
+  rec("㊷ 重新统计容量按钮在工作台存储卡片",
+    pg.text.includes('id="mRecount"') && !pg.text.includes('id="fpRecount"') &&
+    src.includes('$("mRecount").onclick') && src.includes("loadStats();"),
+    undefined, "书籍管理里不再有该按钮");
+
+  // 7f-2. 容量口径统一（2026-12-07）：重算提示与工作台显示同一个数字
+  rec("㊷ 重算提示与工作台同一容量口径（十进制 GB）",
+    src.includes("function fmtGB(n)") &&
+    src.includes("var gb = fmtGB;") &&
+    src.includes("fmtGB(d.bytes || 0)") &&
+    !src.includes("n / 1073741824"),
+    undefined, "2.93GB/3.14GB 同数两写法已消除");
+
+  // 7g. 打标批次批量写入：修 Cloudflare 单次 50 子请求上限导致的固定 17 份缺口
+  rec("㊷ 打标批次一次 pipeline 批量建（不再撞 50 子请求）",
+    src.includes("sqlMany(env, insStmts)") &&
+    src.includes("if (failStmts.length) await sqlMany(env, failStmts)") &&
+    /* 只在"批量建批次"那段要求用 sqlMany；试打面板逐条建是另一段、允许 sqlRetry，
+     * 所以不能全局 `!includes`（那是脆弱断言，会被试打段误伤）。 */
+    /for \(let attempt = 0;[\s\S]{0,120}?sqlMany\(env, insStmts\)/.test(src),
+    undefined, "子请求 2N 降到 N+2，单波异常不中断循环");
+
+  // 7h. 打标缺口只算当前版本（2026-12-10）：历史版"仅溯源"，不产生假缺口
+  rec("㊷ 打标缺口只算当前版本（历史版不要求补打）",
+    src.includes("WHERE v.book_id=? AND b.admin_id=? AND v.is_current=1 ORDER BY v.id") &&
+    !src.includes("WHERE v.book_id=? AND b.admin_id=? ORDER BY v.id`, [bkid, adminId])"),
+    undefined, "book18 实测 12 份缺口全来自历史 v1.1");
+
+  // 7i. 管理页生成后的脚本必须可解析（模板字符串反斜杠防呆）
+  const adminScript = (pg.text.match(/<script>([\s\S]*?)<\/script>/) || [])[1] || "";
+  let adminJsOk = false;
+  try { new Function(adminScript); adminJsOk = adminScript.length > 1000; } catch (e) {}
+  rec("㊷ 管理页主脚本可解析", adminJsOk, undefined,
+    adminJsOk ? `bytes=${adminScript.length}` : "脚本语法错误");
+
+  // 7j. 书籍管理默认收起历史版本，保留展开切换
+  rec("㊷ 书籍管理默认收起历史版本",
+    pg.text.includes('data-oldtog') && pg.text.includes('class="oldvers"') &&
+    src.includes("S.openOld") && src.includes("oldVers.map(verRow)") &&
+    src.includes('wrap.style.display = opened ? "" : "none"'),
+    undefined, "当前版常显，历史版可展开");
+
+  // 7k. 联系人按分组导出 CSV（2026-12-13 改多选分组）
+  rec("㊷ 联系人可按（多选）分组导出 CSV",
+    pg.text.includes('id="expGroupChips"') && pg.text.includes('id="doExportContacts"') &&
+    src.includes("function fillExportGroups") &&
+    src.includes("function expCheckedGids") &&
+    src.includes('["QQ号", "备注", "所属分组"]') &&
+    src.includes('"\\\\ufeff"'),
+    undefined, "多选分组合并去重，带 BOM");
+
+  // 7l. 每版下载次数默认 5 次（2026-12-13 从 10 收到 5）；邮件每日 3 次不变
+  rec("㊷ 每版下载次数默认 5 次（邮件额度仍 3）",
+    src.includes("const clampUses = (v)") &&
+    src.includes("return Number.isFinite(n) ? Math.max(1, Math.min(50, Math.trunc(n))) : 5") &&
+    src.includes('id="genUses" type="number" min="1" max="50" value="5"') &&
+    src.includes("Number(codeRow ? codeRow.max_uses : 5)") &&
+    src.includes("Number(env.OTP_PER_DAY || 3)"),
+    undefined, "扣次逻辑不变，仅改默认上限");
+
+  // 7m. 短时频控：同 QQ 1 分钟 5 次，前端可见提示 + 温馨提示网络建议
+  rec("㊷ 同 QQ 一分钟 5 次下载频控 + 可见提示",
+    src.includes("async function dlRateHit(env, qq)") &&
+    src.includes("p === \"/api/dl/gate\"") &&
+    src.includes("下载过于频繁，请1分钟后再试") &&
+    src.includes("startDownloadNow(url, btn, fname)") &&
+    src.includes("used <= 5") && src.includes("Math.max(0, 5 - g.used)") &&
+    src.includes("fetch(\"/api/dl/gate?c=\"") &&
+    src.includes("建议尝试切换网络环境（如从 WiFi 切换至 5G/4G）") &&
+    src.includes("const gr = await dlRateHit(env, String(sl.qq || \"\"))"),
+    undefined, "领取页 toast + 短链页 HTML 提示，429 不扣次数");
+
+  // 7m-2. 请求级：同一 QQ 连打 6 次门禁，第 6 次必须 429（不靠源码字符串）
+  const gateQq = "777779001";
+  await call("POST", "/api/admin/codes", { book_id: 1, qqs: [gateQq] });
+  const gateCode = ((((await call("GET", "/api/admin/codes?q=" + gateQq)).data || {}).codes) || [])[0] || {};
+  const gateId = Number(gateCode.id) || 0;
+  const gateSeq = [];
+  for (let i = 0; i < 6; i++) {
+    const gr = await reader("GET", "/api/dl/gate?c=" + gateId);
+    gateSeq.push(gr.status);
+  }
+  rec("㊷ 端到端：门禁第 6 次返回 429",
+    gateId > 0 && gateSeq.join(",") === "200,200,200,200,200,429",
+    undefined, `statuses=${gateSeq.join(",")}`);
+
+  /* 2026-12-11 测试 agent 第二轮 P1/P2 修复（D1-D5）源码守卫 */
+  rec("㊷ P1 安全：/dl 成品下载强制校验 c 归属 + 无效 c 门禁 400",
+    src.includes("缺少领取码标识，请从分享链接重新领取") &&
+    src.includes("领取码与下载文件不匹配") &&
+    src.includes("owners.includes(String(cc.qq))") &&
+    src.includes('code: "BAD_CODE"') && src.includes("if (!cr) return j({ ok: false, code: \"BAD_CODE\""),
+    undefined, "D1 去 c / D2 改 c / D4 脏行 / D5 无效 c 探测");
+
+  // D5 端到端：无效 c 门禁返回 400
+  const gateBad = await reader("GET", "/api/dl/gate?c=99999999");
+  rec("㊷ 端到端：无效 c 门禁返回 400（不再恒 200）",
+    gateBad.status === 400, undefined, `status=${gateBad.status}`);
+
+  /* 2026-12-11 测试 agent 第二轮 P2/P3 修复源码守卫 */
+  rec("㊷ P2/P3：D6 登出失效 + D7 次数钳制 + D8 5xx 文案 + a11y/Enter/引导",
+    src.includes("INSERT INTO app_config(k,v,updated_at) VALUES('admin_pw_ver'") &&
+    src.includes("const clampUses = (v)") && src.includes("args.push(clampUses(b.max_uses))") &&
+    src.includes('d.error = "服务异常，请稍后重试"') &&
+    src.includes('aria-label="管理员口令"') &&
+    src.includes('$("askModal").setAttribute("aria-modal", "true")') &&
+    src.includes('if (e.key === "Escape") { e.preventDefault(); closeAsk(); return; }') &&
+    src.includes('if (e.key === "Enter") { e.preventDefault(); if ($("go")) $("go").click(); }') &&
+    src.includes('id="dashGuide"'),
+    undefined, "登出 ver+1 / 次数0→1 / 5xx固定文案 / 口令label / 焦点陷阱 / Escape / Enter / 引导");
+
+  /* 2026-12-13 六项反馈源码守卫 */
+  rec("㊷ 交付状态：未发码行也有勾选/出书状态/次数/发码入口",
+    src.includes('class="ckn" data-ckn=') &&
+    src.includes("function ckNoQqs") && src.includes("id=\"ckIssue\"") &&
+    src.includes("S.ckNo") &&
+    /* 2026-12-13 第 6 轮：范围内没本书码的人按全局码补（一人一码全站通用） */
+    src.includes("FROM claim_codes WHERE admin_id=? AND qq IN (${ph})") &&
+    src.includes("SUM(IFNULL(u.uses,0)) AS used_b") &&
+    src.includes("<span class=\"use\">0/' + nCap +"),
+    undefined, "没发码/-/未出书 三个问题一起修");
+
+  rec("㊷ 打标跳过已有成品（不重复产出/不堆孤儿）",
+    src.includes("const doneSet = new Set();") &&
+    src.includes("!doneSet.has(q + \"|\" + Number(v.id))") &&
+    src.includes("skipped_existing: skippedDone") &&
+    src.includes("无需重复打标"),
+    undefined, "重复打标只打缺的版本");
+
+  rec("㊷ R2 体检 + 只清 out/ 孤儿（不碰母本）",
+    src.includes("/api/admin/files/audit") &&
+    src.includes("/api/admin/files/purge-orphans") &&
+    src.includes('o.key.indexOf("out/") === 0'),
+    undefined, "别误删母本");
+
+  rec("㊷ 分享链接：失效链也保留勾选 + 批量删除 + 改期",
+    src.includes('class="lkck" data-lkid="') &&
+    src.includes('data-lkdead=') && src.includes("id=\"lkDelSel\"") &&
+    src.includes("选中的都是已失效链接，重生成没有意义"),
+    undefined, "第3条：过期/作废不能成孤儿");
+
+  rec("㊷ 联系人：按分组多选导出",
+    src.includes("function expCheckedGids") &&
+    src.includes('id="expGroupChips"') &&
+    pg.text.includes("expGroupChips") && !pg.text.includes('id="expGroup"'),
+    undefined, "第5条：多选分组合并去重");
+
+  /* 2026-12-13：批量统一每版上限（setmax）。造两个不同上限的码，全站改 5 后都变 5。 */
+  await bootSql("INSERT OR REPLACE INTO claim_codes(admin_id,book_id,qq,code,status,max_uses) "
+    + "VALUES(1,2,'777780001','SMX001','active',10),(1,2,'777780002','SMX002','active',3)");
+  const smRes = await call("POST", "/api/admin/codes/bulk",
+    { action: "setmax", max_uses: 5, all: true });
+  const smRows = await bootSql("SELECT max_uses FROM claim_codes WHERE qq IN ('777780001','777780002')");
+  const smVals = (smRows.results?.[0]?.response?.result?.rows || []).map((x) => Number(x[0]?.value));
+  rec("㊷ 批量统一每版上限 setmax：全站旧码 10/3 → 5",
+    smRes.data.ok && smRes.data.max_uses === 5 &&
+    smVals.length === 2 && smVals.every((v) => v === 5),
+    undefined, `changed=${smRes.data.changed} vals=${smVals.join(",")}`);
+  await bootSql("DELETE FROM claim_codes WHERE qq IN ('777780001','777780002')");
+
+  /* 2026-12-13 第 2 条根治：修复被历史清洗的母本 filename（脏名→原文 label） */
+  await bootSql("INSERT OR REPLACE INTO books(id,admin_id,title,r2_key,size,share_status) "
+    + "VALUES(980,1,'脏名书','books/980/1.epub',1000,'open')");
+  await bootSql("DELETE FROM book_versions WHERE book_id=980");
+  await bootSql("INSERT INTO book_versions(book_id,version_no,label,r2_key,filename,size,is_current,kind) "
+    + "VALUES(980,1,'【荼蓠休休】刺棠 - 雾圆','books/980/1.epub','_荼蓠休休_刺棠_-_雾圆.epub',1000,1,'variant')");
+  const fnRes = await call("POST", "/api/admin/books/fixnames", {});
+  const fnAfter = String((await bootSql(
+    "SELECT filename FROM book_versions WHERE book_id=980"
+  )).results?.[0]?.response?.result?.rows?.[0]?.[0]?.value || "");
+  rec("㊷ 母本脏名修复：_荼蓠..._刺棠 → 【荼蓠休休】刺棠 - 雾圆.epub",
+    fnRes.data.ok && fnRes.data.fixed >= 1 && fnAfter === "【荼蓠休休】刺棠 - 雾圆.epub",
+    undefined, `fixed=${fnRes.data.fixed} after=${fnAfter}`);
+  await bootSql("DELETE FROM book_versions WHERE book_id=980");
+  await bootSql("DELETE FROM books WHERE id=980");
+
+  // 7n. 批量重置领取码：两个选项（保留次数 / 清次数），新码上限必须 10
+  const rgQq = "777779002";
+  await bootSql("INSERT OR REPLACE INTO claim_codes(admin_id,book_id,qq,code,status,uses,max_uses)" +
+                " VALUES(1,1,?,'RKEEP2','active',2,3)", [{ type: "text", value: rgQq }]);
+  let rgRow = (((await call("GET", "/api/admin/codes?q=" + rgQq)).data || {}).codes || [])[0] || {};
+  const rgId = Number(rgRow.id), rgOld = String(rgRow.code || "");
+  await bootSql("DELETE FROM code_uses WHERE code_id=?", [rgId]);
+  await bootSql("INSERT INTO code_uses(code_id,version_id,uses) VALUES(?,5,2)", [rgId]);
+  const rgRes = await call("POST", "/api/admin/codes/bulk",
+    { ids: [rgId], action: "regen" });
+  const rgRow2 = (((await call("GET", "/api/admin/codes?q=" + rgQq)).data || {}).codes || [])[0] || {};
+  const rgLedger = await sqlVal("SELECT IFNULL(SUM(uses),0) FROM code_uses WHERE code_id=?", [rgId]);
+  const rgStorageUses = await sqlVal("SELECT uses FROM claim_codes WHERE id=?", [rgId]);
+  /* 码表 API 的 uses 是"有成品的当前版本"口径；测试 QQ 没有 files，所以直接查两张真表。 */
+  rec("㊷ 批量重置领取码：保留次数，上限 5",
+    rgRes.data.ok && rgRes.data.changed === 1 && rgRes.data.reset === false &&
+    rgRow2.code !== rgOld && Number(rgRow2.max_uses) === 5 &&
+    Number(rgLedger) === 2 && Number(rgStorageUses) === 2,
+    undefined, `${rgOld}→${rgRow2.code} ledger=${rgLedger} stored=${rgStorageUses} max=${rgRow2.max_uses}`);
+
+  const rcQq = "777779003";
+  await bootSql("INSERT OR REPLACE INTO claim_codes(admin_id,book_id,qq,code,status,uses,max_uses)" +
+                " VALUES(1,1,?,'RCLEAR3','active',3,3)", [{ type: "text", value: rcQq }]);
+  let rcRow = (((await call("GET", "/api/admin/codes?q=" + rcQq)).data || {}).codes || [])[0] || {};
+  const rcId = Number(rcRow.id), rcOld = String(rcRow.code || "");
+  await bootSql("DELETE FROM code_uses WHERE code_id=?", [rcId]);
+  await bootSql("INSERT INTO code_uses(code_id,version_id,uses) VALUES(?,5,3)", [rcId]);
+  const rcRes = await call("POST", "/api/admin/codes/bulk",
+    { ids: [rcId], action: "regen_reset" });
+  const rcRow2 = (((await call("GET", "/api/admin/codes?q=" + rcQq)).data || {}).codes || [])[0] || {};
+  const rcLedger = await sqlVal("SELECT IFNULL(SUM(uses),0) FROM code_uses WHERE code_id=?", [rcId]);
+  rec("㊷ 批量重置领取码+清次数：账本同步清零",
+    rcRes.data.ok && rcRes.data.changed === 1 && rcRes.data.reset === true &&
+    rcRow2.code !== rcOld && Number(rcRow2.max_uses) === 5 &&
+    Number(rcRow2.uses) === 0 && Number(rcLedger) === 0,
+    undefined, `${rcOld}→${rcRow2.code} uses=${rcRow2.uses} ledger=${rcLedger}`);
+
+  // 7o. 批量重置分享链接：换 id，旧链立即 404，新链进列表且 hits 归零
+  const lkMade = await call("POST", "/api/admin/booklinks", { book_id: 1 });
+  const lkOldId = String(lkMade.data.id || "");
+  const lkReset = await call("POST", "/api/admin/booklinks/reset", { ids: [lkOldId] });
+  const lkNewId = String(((lkReset.data.links || [])[0] || {}).id || "");
+  const lkOldPage = await reader("GET", "/s/" + lkOldId);
+  const lkListAfter = (((await call("GET", "/api/admin/booklinks")).data || {}).links || []);
+  rec("㊷ 批量重置分享链接：旧链 404、新链生效",
+    lkReset.data.ok && lkReset.data.reset === 1 && lkNewId && lkNewId !== lkOldId &&
+    lkOldPage.status === 404 && String(lkReset.data.links[0].url).endsWith(lkNewId) &&
+    lkListAfter.some((x) => x.id === lkNewId) && !lkListAfter.some((x) => x.id === lkOldId),
+    undefined, `${lkOldId.slice(0, 8)}→${lkNewId.slice(0, 8)} old=${lkOldPage.status}`);
+  if (lkNewId) await call("POST", "/api/admin/booklinks/" + lkNewId + "/cancel", {});
+
+  rec("㊷ 发码中心双入口 + 链接管理同步更新",
+    pg.text.includes('id="ckRegenKeep"') && pg.text.includes('id="ckRegenClear"') &&
+    pg.text.includes('id="dvResetLink"') && pg.text.includes('id="lkBar"') &&
+    pg.text.includes('id="lkRegen"') &&
+    src.includes('action: clear ? "regen_reset" : "regen"') &&
+    src.includes('"/api/admin/booklinks/reset"'),
+    undefined, "两处共用同一后端口径");
+
   // 8. 领取码条数不再重复"条"
   rec("㊷ 「领取码 N 条」不重复",
     !pg.text.includes('id="codeCount">0</span> 条') && pg.text.includes('id="codeCount"'),
@@ -2138,6 +2496,12 @@ async function getText(path) {
   rec("㊷ 重新统计容量接口可用",
     rc.status === 200 && rc.data.ok && Number(rc.data.bytes) >= 0, rc.ms,
     `objects=${rc.data.objects} bytes=${rc.data.bytes}`);
+  if (!rc.data.skipped) {
+    const stAfter = await call("GET", "/api/admin/stats");
+    rec("㊷ 重算后工作台读到同一字节数",
+      Number(stAfter.data.r2.used) === Number(rc.data.bytes), rc.ms,
+      `recount=${rc.data.bytes} stats=${stAfter.data.r2.used}`);
+  }
 
   // 11. 领取人行两行结构
   rec("㊷ 领取人行：QQ+次数 / 标签+分组",
@@ -2485,7 +2849,7 @@ async function getText(path) {
   await bootSql("DELETE FROM recipients WHERE qq IN ('123480001','123480002','123480003')");
 }
 
-const bad = rows.filter((x) => !x.ok);
+let bad = rows.filter((x) => !x.ok);
 
 /* ---------------- ㊹ 分享范围必须真拦住（2026-11-27 晚） ---------------- */
 {
@@ -2575,6 +2939,77 @@ const bad = rows.filter((x) => !x.ok);
   await bootSql("DELETE FROM files WHERE qq='123458003'");
 }
 
+  /* 2026-12-11 测试 agent 报告：3 个 P1 + 溯源降级提示 + 溯源超时对齐 */
+  const { readFileSync } = await import("node:fs");
+  const wSrc = readFileSync(new URL("./worker_poc.js", import.meta.url), "utf8");
+  const pySrc = readFileSync(new URL("./decode_trace.py", import.meta.url), "utf8");
+  const yamlSrc = readFileSync(new URL("./trace_poc.yml", import.meta.url), "utf8");
+  rec("㊼ P1-1：无分组时 groups 请求有终止标志",
+    wSrc.includes("!CG.groupsLoaded") && wSrc.includes("CG.groupsLoaded = true"),
+    undefined, "空数组不再自递归");
+  rec("㊼ P1-2：领取页有自己的可见提示条",
+    wSrc.includes('id="pageToast"') && wSrc.includes("function toast(msg, kind)"),
+    undefined, "429 不再调用未定义 toast");
+  rec("㊼ P1-3：码表按书过滤（无分享范围也不串号）",
+    wSrc.includes('const bookWhere = scopeBook && !q ? " AND book_id=?" : ""') &&
+    wSrc.includes("${bookWhere}"),
+    undefined, "SQL 层过滤 book_id");
+  rec("㊼ P2：溯源降级提示不被轮询首屏覆盖 + 回显收到原文件名",
+    wSrc.includes('pollTraceJob(d.job_id, d.warning || "", d.engine || "", d.filename || f.name || "")') &&
+    wSrc.includes("function pollTraceJob(id, warning, engine, fname)") &&
+    wSrc.includes('String(engine || "") === "local"') &&
+    wSrc.includes("已转本机解码（云端触发失败）") &&
+    wSrc.includes("本次上传文件名（系统原样收到）"),
+    undefined, "warning/engine 首屏 + 原文件名回显");
+  rec("㊼ 溯源超时与 Actions 对齐（22/23 分钟 + 30 分钟 token）",
+    wSrc.includes("datetime('now','-22 minutes')") &&
+    wSrc.includes("Date.now() - t0 > 1380000") &&
+    wSrc.includes('makeToken(env, "trace", jobId, 1800)') &&
+    yamlSrc.includes("timeout-minutes: 20"),
+    undefined, "12 分钟早杀已消除");
+  rec("㊼ 溯源分层解码：每层只喂自己的密钥并限制层体检图数",
+    pySrc.includes('group == "zero"') && pySrc.includes('group == "channels"') &&
+    pySrc.includes('group == "css"') && pySrc.includes('group == "lsb"') &&
+    pySrc.includes('("lsb", args.max_images)') &&
+    pySrc.includes("LR.scan_pool = lambda") &&
+    pySrc.includes('build_keys_list([hit], "all")'),
+    undefined, "候选量降到 1/6");
+  const cq1 = "777788001", cq2 = "777788002";
+  await bootSql("DELETE FROM claim_codes WHERE qq IN (?,?)",
+    [{ type: "text", value: cq1 }, { type: "text", value: cq2 }]);
+  await bootSql(`INSERT INTO claim_codes(admin_id,book_id,qq,code,max_uses)
+                 VALUES(1,1,?,'ZZZ001',10),(1,2,?,'ZZZ002',10)`,
+    [{ type: "text", value: cq1 }, { type: "text", value: cq2 }]);
+  const b1 = await call("GET", "/api/admin/codes?book_id=1&limit=500");
+  const b2 = await call("GET", "/api/admin/codes?book_id=2&limit=500");
+  const q1 = ((b1.data || {}).codes || []).map((x) => x.qq);
+  const q2 = ((b2.data || {}).codes || []).map((x) => x.qq);
+  rec("㊼ 端到端：两本书未设分享范围，码表仍按书隔离",
+    b1.status === 200 && b2.status === 200 &&
+    q1.includes(cq1) && !q1.includes(cq2) &&
+    q2.includes(cq2) && !q2.includes(cq1),
+    b1.ms, `book1=${q1.length} book2=${q2.length}`);
+  await bootSql("DELETE FROM claim_codes WHERE qq IN (?,?)",
+    [{ type: "text", value: cq1 }, { type: "text", value: cq2 }]);
+
+  /* 2026-12-11 D6 端到端：登出后旧 cookie 立即失效（必须放最后，ver+1 会影响后续登录） */
+  {
+    const login = await call("POST", "/api/admin/login", { password: INITPW });
+    const oldCk = (String(login.headers.get("set-cookie") || "").match(/wm_admin=([^;]+)/) || [])[1] || "";
+    const withOld = (p) => call("GET", p, null, { Cookie: "wm_admin=" + oldCk, "X-Admin-Pass": "" });
+    const before = await withOld("/api/admin/books");
+    await call("POST", "/api/admin/logout");                 // 登出（会 ver+1）
+    const after = await withOld("/api/admin/books");         // 旧 cookie 重放
+    const relogin = await call("POST", "/api/admin/login", { password: INITPW });
+    const newCk = (String(relogin.headers.get("set-cookie") || "").match(/wm_admin=([^;]+)/) || [])[1] || "";
+    const withNew = await call("GET", "/api/admin/books", null,
+      { Cookie: "wm_admin=" + newCk, "X-Admin-Pass": "" });
+    rec("㊷ D6 端到端：登出后旧 cookie 401，重新登录恢复",
+      before.status === 200 && after.status === 401 && withNew.status === 200,
+      undefined, `before=${before.status} after=${after.status} relogin=${withNew.status}`);
+  }
+
+bad = rows.filter((x) => !x.ok);
 console.log(`\n==== ${rows.length} 项检查：通过 ${rows.length - bad.length}，失败 ${bad.length} ====`);
 console.log(`总耗时 ${ms(Date.now() - t0)}ms`);
 console.log(`\n核心数字（本地，不含云网络）：`);
