@@ -144,37 +144,61 @@ def _upload_raw(ck, path, filename, folder_id="-1"):
     data = {"task": "1", "vie": "2", "ve": "2", "id": "WU_FILE_0",
             "name": filename, "folder_id_bb_n": str(folder_id)}
     last = ""
-    for base in ("https://pc.woozooo.com", "https://up.woozooo.com"):
-        sess = _rq.Session()
-        sess.cookies.update(ck)
-        try:
-            with open(path, "rb") as fh:
-                files = {"upload_file": (filename, fh, "application/octet-stream")}
-                r = sess.post(base + "/html5up.php", data=data, files=files,
-                              headers=headers, timeout=(15, 90))
-        except Exception as e:  # noqa: BLE001
-            last = "%s 异常 %r" % (base, e)
-            log("html5up %s" % last)
-            continue
-        log("html5up %s http=%s body=%s" % (base, r.status_code, " ".join(r.text[:220].split())))
-        if r.status_code != 200:
-            last = "%s HTTP %s: %s" % (base, r.status_code, " ".join(r.text[:140].split()))
-            continue
-        try:
-            jj = r.json()
-        except Exception:  # noqa: BLE001
-            last = "%s 非 JSON: %s" % (base, " ".join(r.text[:160].split()))
-            continue
-        if str(jj.get("zt")) != "1":
-            last = "%s zt=%s info=%s" % (base, jj.get("zt"), str(jj.get("info"))[:120])
-            continue
-        try:
-            fid = int(jj["text"][0]["id"])
-        except Exception:  # noqa: BLE001
-            last = "%s 返回无 id: %s" % (base, " ".join(r.text[:160].split()))
-            continue
-        if fid:
-            return fid
+    import time as _time
+    hosts = ("https://pc.woozooo.com", "https://up.woozooo.com")
+    # 2026-12-19 晚：8.5MB 成品偶发单次 90s 写超时（同大小白天能成功）→ 失败自动换域名重试。
+    # 总预算 420s（留出下载+建目录+分享，整体在 Actions 15min 超时内）。
+    deadline = _time.time() + 420
+    attempt = 0
+    while _time.time() < deadline:
+        round_ok = False
+        for base in hosts:
+            if _time.time() >= deadline:
+                break
+            attempt += 1
+            rem = max(30, deadline - _time.time())
+            t_out = (20, min(120, int(rem)))
+            sess = _rq.Session()
+            sess.cookies.update(ck)
+            try:
+                with open(path, "rb") as fh:
+                    files = {"upload_file": (filename, fh, "application/octet-stream")}
+                    r = sess.post(base + "/html5up.php", data=data, files=files,
+                                  headers=headers, timeout=t_out)
+            except Exception as e:  # noqa: BLE001
+                last = "%s 异常 %r" % (base, e)
+                log("[upload try %d] %s 异常 %r" % (attempt, base, e))
+                _time.sleep(min(3 * attempt, 8))
+                continue
+            log("[upload try %d] %s http=%s body=%s" % (
+                attempt, base, r.status_code, " ".join(r.text[:220].split())))
+            if r.status_code != 200:
+                last = "%s HTTP %s: %s" % (base, r.status_code, " ".join(r.text[:140].split()))
+                _time.sleep(2)
+                continue
+            try:
+                jj = r.json()
+            except Exception:  # noqa: BLE001
+                last = "%s 非 JSON: %s" % (base, " ".join(r.text[:160].split()))
+                _time.sleep(2)
+                continue
+            if str(jj.get("zt")) != "1":
+                last = "%s zt=%s info=%s" % (base, jj.get("zt"), str(jj.get("info"))[:120])
+                _time.sleep(2)
+                continue
+            try:
+                fid = int(jj["text"][0]["id"])
+            except Exception:  # noqa: BLE001
+                last = "%s 返回无 id: %s" % (base, " ".join(r.text[:160].split()))
+                _time.sleep(2)
+                continue
+            if fid:
+                if attempt > 1:
+                    log("上传重试第 %d 次成功（%s）" % (attempt, base))
+                round_ok = True
+                return fid
+        if not round_ok:
+            _time.sleep(2)
     raise RuntimeError("蓝奏上传失败: " + (last or "未知"))
 
 
