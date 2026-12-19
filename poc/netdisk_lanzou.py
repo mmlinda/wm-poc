@@ -266,7 +266,42 @@ def delete_one(job_id, cb, remote_id):
         post_cb(job_id, cb, {"mode": "delete", "ok": False, "error": str(e)[:280]})
 
 
+def health_check():
+    """蓝奏 Cookie 存活检测（Cookie 只在这里/GitHub Secret 一份）→ 上报 Worker 存状态。
+    依赖体检页读 Worker 的状态，运营不用在 .env.poc 再填一次。"""
+    ok = False
+    msg = ""
+    try:
+        ck = _parse_cookie(LZ_COOKIE)
+        if not ck.get("ylogin") or not ck.get("phpdisk_info"):
+            msg = "cookie 缺 ylogin/phpdisk_info"
+        else:
+            r = requests.post(
+                "https://pc.woozooo.com/doupload.php",
+                data={"task": "5", "folder_id": "-1", "pg": "1"}, cookies=ck,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+                         "Referer": "https://pc.woozooo.com/mydisk.php"}, timeout=20)
+            try:
+                zt = str(r.json().get("zt"))
+            except Exception:  # noqa: BLE001
+                zt = "non-json http=%s" % r.status_code
+            ok = zt == "1"
+            msg = "task5 zt=%s" % zt
+    except Exception as e:  # noqa: BLE001
+        msg = repr(e)[:150]
+    try:
+        rr = requests.post("%s/api/netdisk/health?t=%s" % (WORKER, WATCHDOG),
+                           json={"ok": ok, "msg": msg}, timeout=30)
+        log("health 上报 ok=%s http=%s (%s)" % (ok, rr.status_code, msg))
+    except Exception as e:  # noqa: BLE001
+        log("health 上报失败: %s" % e)
+
+
 def main():
+    if MODE == "check" and WORKER:
+        health_check()
+        return
     if JOB_ID and JOB_CB and WORKER:
         job = get_job(JOB_ID, JOB_CB, MODE)
         log("job=%s mode=%s status=%s" % (JOB_ID, MODE, job.get("status")))
@@ -275,10 +310,11 @@ def main():
         else:
             upload_one(JOB_ID, JOB_CB, job)
         return
-    # 定时清理：拿过期/待删列表逐个删
+    # 定时：先做 Cookie 存活检测（结果回写体检页），再清理过期分享
     if not (WORKER and WATCHDOG):
         log("无任务参数，且缺 WORKER/WATCHDOG_TOKEN，退出")
         return
+    health_check()
     r = requests.get("%s/api/netdisk/expired?t=%s" % (WORKER, WATCHDOG), timeout=30)
     r.raise_for_status()
     items = (r.json() or {}).get("items") or []
