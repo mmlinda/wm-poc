@@ -436,46 +436,48 @@ function daysLeft(iso) {
 }
 
 /* 2026-12-19：蓝奏云 Cookie 存活检测（网盘备用链接依赖）。
- * Cookie 有期限（浏览器会话/数月），过期后网盘上传会静默失败（回调 failed）；
- * 体检这里主动打一次 doupload task=5：zt==1 = 有登录态。
- * Cookie 来自 Worker env.LANZOU_COOKIE（与 GitHub Secrets 里那份同值）。 */
+ * Cookie 只存在 GitHub Secrets 一处（运营不再两处填、改一处还容易改错）。
+ * 检测在 GitHub Actions 里跑（那里有 LANZOU_COOKIE），结果回调本 Worker 存 app_config；
+ * 体检只读结果。点「重新检测」(force=1) 会顺手派一次 check（约 1 分钟出结果）。 */
 async function checkLanzou(env) {
-  const raw = env.LANZOU_COOKIE || "";
-  if (!raw) {
-    return { status: "warn",
-             detail: "没配 LANZOU_COOKIE（Worker env）：网盘上传/分享照常（用 GitHub Secrets），但体检无法检测存活。" +
-                     "在 poc/.env.poc 加一行 LANZOU_COOKIE=… 再部署即可纳入检测" };
-  }
-  const ck = {};
-  for (const part of String(raw).replace(/\r?\n/g, "").split(";")) {
-    const i = part.indexOf("=");
-    if (i > 0) ck[part.slice(0, i).trim()] = part.slice(i + 1).trim();
-  }
-  if (!ck.ylogin || !ck.phpdisk_info) {
-    return { status: "fail", detail: "LANZOU_COOKIE 缺 ylogin 或 phpdisk_info（复制不完整，重新复制整串 Cookie）" };
-  }
+  let rec = null, at = "";
   try {
-    const r = await depFetch("https://pc.woozooo.com/doupload.php", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Cookie": "ylogin=" + ck.ylogin + "; phpdisk_info=" + ck.phpdisk_info,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Referer": "https://pc.woozooo.com/mydisk.php",
-      },
-      body: "task=5&folder_id=-1&pg=1",
-    }, 8000);
-    if (!r.ok) return { status: "warn", detail: "蓝奏返回 HTTP " + r.status };
-    const j = await r.json().catch(() => null);
-    if (j && String(j.zt) === "1") {
-      return { status: "ok", detail: "Cookie 有效（已登录 · 网盘上传/分享可用）· 建议每 1~2 个月重新复制一次" };
+    const row = rowsToObjs(await sql(env,
+      "SELECT v, updated_at FROM app_config WHERE k='netdisk_health'"))[0];
+    if (row && row.v) {
+      try { rec = JSON.parse(row.v); } catch (_) { rec = null; }
+      at = row.updated_at || "";
     }
-    return { status: "fail",
-             detail: "蓝奏 Cookie 已失效（未登录）：浏览器重新登录 → 复制 Cookie → 同时更新 GitHub Secrets 与 Worker env 的 LANZOU_COOKIE" };
-  } catch (e) {
-    return { status: "warn", detail: "探测超时/网络异常：" + String((e && e.message) || e).slice(0, 80) };
+  } catch (_) { /* 读不到库就按"还没检测"处理 */ }
+  if (!rec) {
+    return { status: "warn",
+             detail: "还没检测过：点右下「重新检测」会向 GitHub Actions 派一次检测（约 1 分钟出结果，再点一次刷新）；" +
+                     "每天 11:00 也会自动检测" };
   }
+  const when = at || (rec.at || "");
+  if (rec.ok) {
+    return { status: "ok",
+             detail: "Cookie 有效（已登录 · 检测于 " + when + "）· 每天自动复检；失效时这里会变红提示重新复制" };
+  }
+  return { status: "fail",
+           detail: "Cookie 已失效（" + String(rec.msg || "未登录").slice(0, 80) + " · 检测于 " + when +
+                   "）：浏览器重新登录 → 复制 Cookie → 只更新 GitHub Secrets 的 LANZOU_COOKIE 即可" };
+}
+
+/* 派一次蓝奏体检（Actions netdisk.yml mode=check）。不改任何任务记录，只回写 health。 */
+async function dispatchNetdiskHealth(env) {
+  try {
+    const r = await fetch(
+      `https://api.github.com/repos/${env.GH_REPO}/actions/workflows/netdisk.yml/dispatches`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${env.GH_PAT}`, Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "wm-poc-worker",
+          "Content-Type": "application/json" },
+        body: JSON.stringify({ ref: env.GH_REF || "main",
+          inputs: { id: "", cb: "", worker: env.PUBLIC_BASE, mode: "check" } }),
+      });
+    return r.status === 204;
+  } catch (_) { return false; }
 }
 
 async function checkGithub(env) {
@@ -6223,7 +6225,16 @@ function loadDeps(force) {
     box.innerHTML = '<div class="bad">检测失败（网络或服务不可用）</div>';
   });
 }
-if ($("depsRun")) $("depsRun").onclick = function () { this.disabled = true; loadDeps(true); setTimeout(function(){ if($("depsRun")) $("depsRun").disabled = false; }, 3000); };
+if ($("depsRun")) $("depsRun").onclick = function () {
+  var btn = this;
+  btn.disabled = true; btn.textContent = "检测中…";
+  loadDeps(true);
+  /* 蓝奏检测在 Actions 里跑（约 1 分钟）：45 秒后自动再刷一次，不用手点两次 */
+  setTimeout(function () {
+    btn.disabled = false; btn.textContent = "重新检测";
+    loadDeps(false);
+  }, 45000);
+};
 
 /* ---------------- 历史溯源记录 ---------------- */
 function trSize(n) {
@@ -8533,6 +8544,9 @@ export default {
               if (cached) return j(JSON.parse(cached), 200, origin);
             } catch (_) { /* KV 不可用就直接算 */ }
           }
+          /* force=1（点了「重新检测」）顺手派一次蓝奏 Cookie 体检（Actions 有 Cookie）：
+           * 不等它完成（Actions 要几十秒），下次刷新/自动刷新读回结果。 */
+          if (force) { try { await dispatchNetdiskHealth(env); } catch (_) { /* 忽略 */ } }
           const rep = await depsReport(env, url.origin);
           try { await env.KV.put("deps:report", JSON.stringify(rep), { expirationTtl: 600 }); }
           catch (_) { /* 忽略 */ }
@@ -11584,6 +11598,23 @@ export default {
            String(b.remote_id || "").slice(0, 100), exp, id]);
         return j({ ok: true, status: "ready", expires_at: exp }, 200, origin);
       }
+      if (p === "/api/netdisk/health" && req.method === "POST") {
+        const tok = (url.searchParams.get("t") || req.headers.get("X-Watchdog") || "").trim();
+        if (!env.WATCHDOG_TOKEN || tok !== String(env.WATCHDOG_TOKEN)) {
+          return j({ ok: false, error: "unauthorized" }, 403, origin);
+        }
+        let b = {};
+        try { b = await req.json(); } catch (_) { /* 空 body */ }
+        const rec = JSON.stringify({ ok: !!b.ok, msg: String(b.msg || "").slice(0, 200),
+                                     at: new Date().toISOString().slice(0, 19).replace("T", " ") });
+        await sql(env,
+          `INSERT INTO app_config(k,v,updated_at) VALUES('netdisk_health',?,datetime('now'))
+           ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=datetime('now')`, [rec]);
+        /* 体检结果变了，把缓存清掉，下一次打开体检页立刻看到新状态 */
+        try { await env.KV.delete("deps:report"); } catch (_) { /* 忽略 */ }
+        return j({ ok: true }, 200, origin);
+      }
+
       if (p === "/api/netdisk/expired" && req.method === "GET") {
         const tok = (url.searchParams.get("t") || req.headers.get("X-Watchdog") || "").trim();
         if (!env.WATCHDOG_TOKEN || tok !== String(env.WATCHDOG_TOKEN)) {
