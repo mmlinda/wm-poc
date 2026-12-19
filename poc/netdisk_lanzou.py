@@ -151,7 +151,7 @@ def _upload_raw(ck, path, filename, folder_id="-1"):
             with open(path, "rb") as fh:
                 files = {"upload_file": (filename, fh, "application/octet-stream")}
                 r = sess.post(base + "/html5up.php", data=data, files=files,
-                              headers=headers, timeout=600)
+                              headers=headers, timeout=(15, 90))
         except Exception as e:  # noqa: BLE001
             last = "%s 异常 %r" % (base, e)
             log("html5up %s" % last)
@@ -197,7 +197,7 @@ _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 def _lz_post(ck, data, query=""):
     r = requests.post("https://pc.woozooo.com/doupload.php" + query, data=data, cookies=ck,
                       headers={"User-Agent": _UA, "Referer": "https://pc.woozooo.com/mydisk.php",
-                               "Origin": "https://pc.woozooo.com"}, timeout=30)
+                               "Origin": "https://pc.woozooo.com"}, timeout=(10, 20))
     try:
         return r.json()
     except Exception:  # noqa: BLE001
@@ -271,7 +271,7 @@ def upload_one(job_id, cb, job):
             continue
         tmp = "/tmp/nd_%s_%d_%s" % (job_id[:8], idx, name)
         try:
-            with requests.get(url, stream=True, timeout=180) as rr:
+            with requests.get(url, stream=True, timeout=(10, 60)) as rr:
                 rr.raise_for_status()
                 with open(tmp, "wb") as fh:
                     for chunk in rr.iter_content(1024 * 256):
