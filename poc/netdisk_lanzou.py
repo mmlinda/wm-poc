@@ -86,18 +86,31 @@ def lanzou_client():
     code = lzy.login_by_cookie(ck)
     if code != LanZouCloud.SUCCESS:
         # 诊断：把 cookie 键名 + account.php 片段打出来（不含值），方便判断缺什么/是否登录页
-        diag = ""
+        # 不以 account.php 的"含 网盘用户登录"为唯一判据（已登录页也可能带该字样）：
+        # 直接调 doupload.php task=5（列文件）看 zt。"zt:1"=有登录态；zt:0=未登录。
+        diag = "keys=%s" % ",".join(sorted(ck.keys()))
         try:
-            diag = "keys=%s" % ",".join(sorted(ck.keys()))
-            html = lzy._get(lzy._account_url)
-            txt = (html.text if html is not None else "")
-            diag += " | http=%s | %s" % (
-                getattr(html, "status_code", "?"),
-                " ".join(txt[:160].split()))
+            import requests as _rq
+            r = _rq.post("https://pc.woozooo.com/doupload.php",
+                         data={"task": "5", "folder_id": "-1", "pg": "1"},
+                         cookies=ck, headers={
+                             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+                             "Referer": "https://pc.woozooo.com/mydisk.php",
+                             "Origin": "https://pc.woozooo.com",
+                         }, timeout=20)
+            body = " ".join(r.text[:220].split())
+            diag += " | task5 http=%s body=%s" % (r.status_code, body)
+            try:
+                j = r.json()
+                if str(j.get("zt")) == "1":
+                    # 有登录态 → 忽略 login_by_cookie 的页面误判，直接继续
+                    log("task5 zt=1，Cookie 有登录态，继续")
+                    return lzy
+            except Exception:  # noqa: BLE001
+                pass
         except Exception as _e:  # noqa: BLE001
-            diag += " | 诊断异常=%s" % _e
+            diag += " | task5异常=%s" % _e
         log("诊断: " + diag)
-        # 诊断信息随 error 回写库，运营在「网盘备用链接」的状态行就能看到，不用翻 Actions 日志
         raise RuntimeError("蓝奏 Cookie 登录失败 code=%s | %s" % (code, diag))
     return lzy
 
