@@ -281,15 +281,10 @@ def upload_one(job_id, cb, job):
             if sz > 100 * 1024 * 1024:
                 raise RuntimeError("文件 %.1fMB 超过蓝奏单文件 100MB 限制" % (sz / 1048576.0))
             fid = _upload_raw(ck, tmp, name, str(d_qq))
-            info = lzy.get_share_info(fid)
-            s_url = str(getattr(info, "url", "") or "")
-            s_pwd = str(getattr(info, "pwd", "") or "")
-            if not s_url:
-                raise RuntimeError("拿到文件 id=%s 但没取到分享链接" % fid)
+            # 只上传，不单独建分享：一个分享链接 = QQ 目录（含全部当前版本）
             versions.append({"version_id": f.get("version_id"), "filename": name,
-                             "remote_id": str(fid), "share_url": s_url,
-                             "share_pwd": s_pwd, "folder_id": str(d_qq)})
-            log("版本 %s → %s (fid=%s) 提取码 %s" % (name, s_url, fid, s_pwd))
+                             "remote_id": str(fid), "label": f.get("label") or ""})
+            log("版本已上传 %s (fid=%s)" % (name, fid))
         except Exception as e:  # noqa: BLE001
             log("版本 %s 上传失败: %r" % (name, e))
             post_cb(job_id, cb, {"mode": "upload", "ok": False,
@@ -304,15 +299,37 @@ def upload_one(job_id, cb, job):
     if not versions:
         post_cb(job_id, cb, {"mode": "upload", "ok": False, "error": "没有任何版本上传成功"})
         return
-    # 主链接 = 最末尾版本（versions 最后一个），Worker 统一按这个规则取
-    post_cb(job_id, cb, {"mode": "upload", "ok": True, "versions": versions, "expire_days": 1})
+    # 一个分享链接 = QQ 目录（读者打开看到该 QQ 这本书的全部当前版本，平铺在目录里）
+    try:
+        info = lzy.get_share_info(int(d_qq), is_file=False)
+    except Exception as e:  # noqa: BLE001
+        post_cb(job_id, cb, {"mode": "upload", "ok": False,
+                             "error": ("目录已传完但建文件夹分享失败: %s" % e)[:260]})
+        return
+    share_url = str(getattr(info, "url", "") or "")
+    share_pwd = str(getattr(info, "pwd", "") or "")
+    if not share_url:
+        post_cb(job_id, cb, {"mode": "upload", "ok": False,
+                             "error": "文件已上传（%d 个版本）但没取到目录分享链接" % len(versions)})
+        return
+    log("目录分享 %s 提取码 %s（%d 个版本）" % (share_url, share_pwd, len(versions)))
+    post_cb(job_id, cb, {"mode": "upload", "ok": True, "share_url": share_url,
+                         "share_pwd": share_pwd, "folder_id": str(d_qq),
+                         "versions": versions, "expire_days": 1})
 
 
-def delete_one(job_id, cb, remote_ids):
-    """删除蓝奏上的文件（支持多版本：remote_ids 可为 list/逗号串/单个）。"""
+def delete_one(job_id, cb, remote_ids, folder_id=""):
+    """删除：优先删整个 QQ 目录（与该分享一一对应）；失败再逐个删文件。"""
     try:
         ck = _parse_cookie(LZ_COOKIE)
         lzy = lanzou_client_soft(ck)
+        fid_dir = int(folder_id or 0) if str(folder_id or "").strip().isdigit() else 0
+        if fid_dir:
+            try:
+                lzy.delete(fid_dir, is_file=False)
+                log("已删蓝奏目录 fid=%s" % fid_dir)
+            except Exception as e:  # noqa: BLE001
+                log("删目录 %s 失败: %r（继续逐个删文件）" % (fid_dir, e))
         if isinstance(remote_ids, (list, tuple)):
             ids = remote_ids
         else:
@@ -324,8 +341,8 @@ def delete_one(job_id, cb, remote_ids):
                 continue
             try:
                 lzy.delete(fid, is_file=True)
-            except TypeError:
-                lzy.delete(fid)
+            except Exception as e:  # noqa: BLE001
+                log("删文件 %s 失败: %r" % (fid, e))
             log("已删蓝奏文件 fid=%s" % fid)
         post_cb(job_id, cb, {"mode": "delete", "ok": True})
     except Exception as e:  # noqa: BLE001
@@ -373,7 +390,7 @@ def main():
         job = get_job(JOB_ID, JOB_CB, MODE)
         log("job=%s mode=%s status=%s" % (JOB_ID, MODE, job.get("status")))
         if MODE == "delete":
-            delete_one(JOB_ID, JOB_CB, job.get("remote_ids") or job.get("remote_id") or "")
+            delete_one(JOB_ID, JOB_CB, job.get("remote_ids") or "", job.get("remote_id") or "")
         else:
             upload_one(JOB_ID, JOB_CB, job)
         return
@@ -389,7 +406,7 @@ def main():
     for it in items:
         log("清理 %s qq=%s remote=%s" % (str(it.get("id"))[:8], it.get("qq"), it.get("remote_id")))
         # 每条带 cb token（/api/netdisk/expired 签发），删完蓝奏回写把记录销掉
-        delete_one(it.get("id"), it.get("cb") or "", it.get("remote_ids") or it.get("remote_id") or "")
+        delete_one(it.get("id"), it.get("cb") or "", it.get("remote_ids") or "", it.get("remote_id") or "")
         time.sleep(1)
 
 
