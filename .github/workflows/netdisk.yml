@@ -5,8 +5,8 @@
 #   2) 每天 UTC 03:00 定时清理过期分享（删蓝奏文件，让链接失效）
 #
 # 需要的 Secrets（仓库 Settings → Secrets and variables → Actions）：
-#   LANZOU_USER   蓝奏云小号账号（邮箱/手机号）
-#   LANZOU_PASS   蓝奏云小号密码
+#   LANZOU_COOKIE   蓝奏云小号登录 Cookie（必需。浏览器登录后 F12 复制；含 ylogin / phpdisk_info）
+#                   —— 蓝奏已废弃账号密码登录，lanzou-api 只能 login_by_cookie
 #   WATCHDOG_TOKEN   Worker 的 env.WATCHDOG_TOKEN（定时清理鉴权用）
 #   GH_PAT / GH_REPO 等已有 Secrets 本 workflow 不需要；只读本脚本用到的
 
@@ -48,8 +48,7 @@ jobs:
           ND_ID: ${{ inputs.id }}
           ND_CB: ${{ inputs.cb }}
           ND_MODE: ${{ inputs.mode }}
-          LANZOU_USER: ${{ secrets.LANZOU_USER }}
-          LANZOU_PASS: ${{ secrets.LANZOU_PASS }}
+          LANZOU_COOKIE: ${{ secrets.LANZOU_COOKIE }}
           WATCHDOG_TOKEN: ${{ secrets.WATCHDOG_TOKEN }}
         run: |
           if [ -z "$ND_ID" ]; then
