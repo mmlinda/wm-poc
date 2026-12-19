@@ -454,7 +454,7 @@ async function checkLanzou(env) {
              detail: "还没检测过：点右下「重新检测」会向 GitHub Actions 派一次检测（约 1 分钟出结果，再点一次刷新）；" +
                      "每天 11:00 也会自动检测" };
   }
-  const when = at || (rec.at || "");
+  const when = bjTime(at || rec.at || "");
   if (rec.ok) {
     return { status: "ok",
              detail: "Cookie 有效（已登录 · 检测于 " + when + "）· 每天自动复检；失效时这里会变红提示重新复制" };
@@ -1269,6 +1269,8 @@ async function ensureNetdisk(env) {
     { q: "CREATE INDEX IF NOT EXISTS ix_nd_book ON netdisk_shares(admin_id, book_id, qq)", args: [] },
     { q: "CREATE INDEX IF NOT EXISTS ix_nd_exp ON netdisk_shares(status, expires_at)", args: [] },
   ]);
+  /* 多版本：versions 列存 [{version_id,filename,remote_id,share_url,share_pwd}] JSON（主链接=最末尾那个） */
+  try { await sql(env, "ALTER TABLE netdisk_shares ADD COLUMN versions TEXT"); } catch (_) { /* 已存在 */ }
   _netdiskReady = true;
 }
 
@@ -2184,6 +2186,12 @@ const ADMIN_HTML = `<!doctype html>
         <div class="row" style="margin-top:8px">
           <button class="btn sm ghost" id="doNdRefresh">刷新列表</button>
           <span class="sub" id="ndOut"></span>
+        </div>
+        <div id="ndBar" class="batchbar hide" style="margin-top:8px">
+          <label class="chk"><input type="checkbox" id="ndAll"> 全选</label>
+          <span class="sub" id="ndSelN">已选 0 条</span>
+          <button class="btn sm ghost" id="ndDelSel" style="color:var(--bad)">删除所选</button>
+          <button class="btn sm ghost" id="ndDelAll" style="color:var(--bad)">全部删除</button>
         </div>
         <div id="ndList" style="margin-top:10px"><div class="empty">点「刷新列表」加载</div></div>
       </div>
@@ -4788,8 +4796,14 @@ function renderGenOut() {
 var _codeSeq = 0;
 function loadCodes(){
   /* 书列表还没到 → 现在拉一定用错书（初始 #1 甚至已删），会闪一下"全站 188 条"。
-   * 交给 loadBooks 末尾那次重拉，这里直接跳过。 */
-  if (!(S.books || []).length) return Promise.resolve();
+   * 交给 loadBooks 末尾那次重拉，这里直接跳过。
+   * 2026-12-19 测试报告 P2-10：书列表为空（真的没有书）时也要给空态，
+   * 不然发码中心永远停在"加载中…"。 */
+  if (!(S.books || []).length) {
+    if ($("codeList")) $("codeList").innerHTML =
+      '<div class="empty">还没有书：先到「上传母本」建一本书，再回来发码。</div>';
+    return Promise.resolve();
+  }
   var q = ($("q").value || "").trim();
   // 码本身按 QQ 全局，但"交付与状态"里的名单和状态按**当前书**算：
   // 传 book_id 后端只回本书分享范围内的人，出书/下载/次数也只算这本书
@@ -5939,55 +5953,106 @@ function dvGuaranteeLink(b) {
  * 所以复制成功与否都不影响用户拿到链接。 */
 /* ---------- 网盘备用链接（蓝奏云，2026-12-19） ---------- */
 /* 交付状态每行点【网盘】→ 建任务 → 轮询直到 ready → 弹链接框 */
+/* 2026-12-19：库里的到期时间/检测时间都是 UTC 裸串，展示统一转北京时间。 */
+function ndBj(utc) {
+  var t = String(utc || "").trim();
+  if (!t) return "";
+  var d = new Date(t.replace(" ", "T") + "Z");
+  if (isNaN(d.getTime())) return t;
+  return new Date(d.getTime() + 8 * 3600000).toISOString().slice(0, 16).replace("T", " ");
+}
+function ndResetBtn(btn) { if (btn) { btn.disabled = false; btn.textContent = "网盘"; } }
+
 function netdiskShare(qq, btn) {
   if (!qq) return;
   var bid = Number(S.bookId || 0);
   if (!bid) { toast("先选书", "err"); return; }
-  if (btn) { btn.disabled = true; btn.textContent = "生成中…"; }
+  var t0 = Date.now();
+  if (btn) { btn.disabled = true; btn.textContent = "生成中 0s…"; }
+  /* 进度：按钮每秒刷新已等秒数（之前只有静态"生成中…"，超时后静默变回"网盘"）。 */
+  var tick = setInterval(function () {
+    if (btn) btn.textContent = "生成中 " + Math.round((Date.now() - t0) / 1000) + "s…";
+  }, 1000);
+  function stopTick() { clearInterval(tick); }
   api("/api/admin/netdisk/share", { method: "POST", body: { book_id: bid, qq: qq } })
     .then(function (r) {
       var d = r.data || {};
       if (!d.ok) {
-        toast(d.error || "生成失败", "err");
-        if (btn) { btn.disabled = false; btn.textContent = "网盘"; }
-        return;
+        stopTick(); ndResetBtn(btn);
+        toast(d.error || "生成失败", "err"); return;
       }
-      if (d.status === "ready") { showNdLink(d, btn); return; }
+      if (d.status === "ready") { stopTick(); showNdLink(d, btn); return; }
       var tries = 0;
       var timer = setInterval(function () {
         tries++;
         api("/api/admin/netdisk/shares?book_id=" + bid).then(function (r2) {
           var list = (r2.data || {}).shares || [];
           var row = list.filter(function (x) { return String(x.id) === String(d.id); })[0];
-          if (!row) { clearInterval(timer); if (btn) { btn.disabled = false; btn.textContent = "网盘"; } return; }
+          if (!row) {
+            clearInterval(timer); stopTick(); ndResetBtn(btn);
+            toast("任务不见了，去「网盘备用链接」看看", "err"); return;
+          }
           if (row.status === "ready" && row.share_url) {
-            clearInterval(timer); showNdLink(row, btn);
+            clearInterval(timer); stopTick(); showNdLink(row, btn);
           } else if (row.status === "failed") {
-            clearInterval(timer);
-            if (btn) { btn.disabled = false; btn.textContent = "网盘"; }
+            clearInterval(timer); stopTick(); ndResetBtn(btn);
             toast("网盘生成失败：" + (row.error || "未知"), "err");
-          } else if (tries > 40) {
-            clearInterval(timer);
-            if (btn) { btn.disabled = false; btn.textContent = "网盘"; }
+          } else if (tries > 120) {   // 10 分钟（Actions 排队较慢时别静默放弃）
+            clearInterval(timer); stopTick(); ndResetBtn(btn);
             toast("还在排队，稍后到「分享链接管理 → 网盘备用链接」查看", "ok");
           }
         }, function () { /* 偶发网络错下次再试 */ });
-      }, 6000);
+      }, 5000);
     }, function () {
-      if (btn) { btn.disabled = false; btn.textContent = "网盘"; }
+      stopTick(); ndResetBtn(btn);
+      toast("网络异常，未生成", "err");
     });
 }
 
 function showNdLink(row, btn) {
-  if (btn) { btn.disabled = false; btn.textContent = "网盘"; }
+  ndResetBtn(btn);
+  var vs = row.versions || [];
   var txt = String(row.share_url || "") +
     (row.share_pwd ? ("  提取码：" + row.share_pwd) : "");
-  showLinkBox(txt, (row.expires_at ? ("到期 " + row.expires_at + "（北京时间）") : "默认 1 天有效"),
-    "网盘备用链接（蓝奏云）");
+  var exp = row.expires_bj || ndBj(row.expires_at);
+  var meta = (exp ? ("到期 " + exp + "（北京时间）") : "默认 1 天有效") +
+             (vs.length > 1 ? (" · 共 " + vs.length + " 个版本（主链接=最末尾版本，其余版本在「网盘备用链接」里逐个复制）") : "");
+  showLinkBox(txt, meta, "网盘备用链接（蓝奏云）");
+  toast("网盘链接已生成，可复制", "ok");
   if (typeof loadNetdiskShares === "function") loadNetdiskShares();
 }
 
-/* 分享链接管理 → 网盘备用链接 列表 */
+/* 分享链接管理 → 网盘备用链接 列表（多选 / 全选 / 删除所选 / 全部删除） */
+function ndSelIds() {
+  return Array.prototype.map.call(
+    document.querySelectorAll('#ndList .ndck:checked'),
+    function (c) { return c.getAttribute("data-ndck"); });
+}
+function ndSelCount() {
+  var n = ndSelIds().length;
+  if ($("ndSelN")) $("ndSelN").textContent = "已选 " + n + " 条";
+  if ($("ndDelSel")) $("ndDelSel").disabled = !n;
+}
+function ndDelMany(ids, label) {
+  if (!ids.length) { toast("先勾选要删除的链接", "err"); return; }
+  if (!confirm("删除" + label + " " + ids.length + " 条网盘分享？会同时删除蓝奏网盘上的成品文件，读者拿到链接立即失效。")) return;
+  var failed = 0, i = 0;
+  function next() {
+    if (i >= ids.length) {
+      toast("已提交删除 " + (ids.length - failed) + " 条" + (failed ? ("，" + failed + " 条失败") : ""),
+            failed ? "err" : "ok");
+      if ($("ndAll")) $("ndAll").checked = false;
+      loadNetdiskShares();
+      return;
+    }
+    var id = ids[i++];
+    api("/api/admin/netdisk/shares/" + encodeURIComponent(id), { method: "DELETE" })
+      .then(function (r) { if (!(r.data || {}).ok) failed++; next(); },
+            function () { failed++; next(); });
+  }
+  next();
+}
+
 function loadNetdiskShares() {
   var box = $("ndList");
   if (!box) return;
@@ -5995,28 +6060,49 @@ function loadNetdiskShares() {
     var list = (r.data || {}).shares || [];
     if ($("ndCount")) $("ndCount").textContent = list.length ? "(" + list.length + ")" : "";
     if ($("ndCount2")) $("ndCount2").textContent = list.length;
+    var bar = $("ndBar");
     if (!list.length) {
+      if (bar) bar.classList.add("hide");
       box.innerHTML = '<div class="empty">还没有网盘备用链接。到「发码中心-交付与状态」点某人的【网盘】生成。</div>';
       return;
     }
+    if (bar) bar.classList.remove("hide");
+    if ($("ndAll")) $("ndAll").checked = false;
     var now = new Date().toISOString().slice(0, 19).replace("T", " ");
     box.innerHTML = list.map(function (x) {
       var st = x.status === "ready" ? '<span class="tag on">可用</span>'
              : x.status === "failed" ? '<span class="tag bad">失败</span>'
              : x.status === "deleting" ? '<span class="tag off">删除中</span>'
              : '<span class="tag off">生成中</span>';
-      var exp = x.expires_at ? ("到期 " + x.expires_at) : "";
-      if (x.status === "ready" && x.expires_at && String(x.expires_at) <= now) exp += "（已过期）";
-      return '<div class="cr"><div class="cr-top"><b>' + esc(x.qq) + '</b>' + st +
-        '<span class="sub">' + esc(x.book_title || ("书 " + x.book_id)) + ' · ' + esc(x.filename || "") + '</span>' +
-        '<span class="use">' + esc(exp) + '</span></div>' +
-        '<div class="cr-bot">' +
-        (x.share_url ? '<button class="mini" data-ndcopy="' +
-          esc(String(x.share_url) + (x.share_pwd ? ("  提取码：" + x.share_pwd) : "")) + '">复制链接</button>' : '') +
+      var vs = x.versions || [];
+      var exp = x.expires_bj || ndBj(x.expires_at);
+      var expired = x.status === "ready" && x.expires_at && String(x.expires_at) <= now;
+      var expTxt = exp ? ("到期 " + exp + (expired ? "（已过期）" : "") + " 北京时间") : "";
+      var versBtns = "";
+      if (vs.length) {
+        versBtns = vs.map(function (v, i) {
+          var nm = String(v.filename || ("版本" + (i + 1))).replace(/\.epub$/i, "");
+          if (nm.length > 16) nm = nm.slice(0, 16) + "…";
+          return '<button class="mini" data-ndcopy="' + esc(String(v.share_url || "") +
+            (v.share_pwd ? ("  提取码：" + v.share_pwd) : "")) + '" title="' + esc(String(v.filename || "")) +
+            '">复制 ' + esc(nm) + '</button>';
+        }).join("");
+      } else if (x.share_url) {
+        versBtns = '<button class="mini" data-ndcopy="' +
+          esc(String(x.share_url) + (x.share_pwd ? ("  提取码：" + x.share_pwd) : "")) + '">复制链接</button>';
+      }
+      return '<div class="cr"><div class="cr-top">' +
+        '<input type="checkbox" class="ndck" data-ndck="' + esc(x.id) + '">' +
+        '<b>' + esc(x.qq) + '</b>' + st +
+        '<span class="sub">' + esc(x.book_title || ("书 " + x.book_id)) + ' · ' + esc(x.filename || "") +
+        (vs.length > 1 ? (' · ' + vs.length + ' 个版本') : '') + '</span>' +
+        '<span class="use">' + esc(expTxt) + '</span></div>' +
+        '<div class="cr-bot">' + versBtns +
         '<button class="mini bad" data-nddel="' + esc(x.id) + '">删除（含网盘文件）</button>' +
         (x.error ? '<span class="sub bad">' + esc(x.error) + '</span>' : '') +
         '</div></div>';
     }).join("");
+    ndSelCount();
   });
 }
 
@@ -6048,6 +6134,20 @@ if ($("ndList")) $("ndList").onclick = function (e) {
         loadNetdiskShares();
       });
   }
+};
+if ($("ndList")) $("ndList").onchange = function (e) {
+  if (e.target && e.target.classList && e.target.classList.contains("ndck")) ndSelCount();
+};
+if ($("ndAll")) $("ndAll").onchange = function () {
+  var on = this.checked;
+  Array.prototype.forEach.call(document.querySelectorAll('#ndList .ndck'), function (c) { c.checked = on; });
+  ndSelCount();
+};
+if ($("ndDelSel")) $("ndDelSel").onclick = function () { ndDelMany(ndSelIds(), "选中的"); };
+if ($("ndDelAll")) $("ndDelAll").onclick = function () {
+  var all = Array.prototype.map.call(document.querySelectorAll('#ndList .ndck'),
+    function (c) { return c.getAttribute("data-ndck"); });
+  ndDelMany(all, "全部");
 };
 
 function showLinkBox(url, meta, title, hint) {
@@ -9437,6 +9537,11 @@ export default {
               WHERE s.admin_id=? ${bkid ? "AND s.book_id=?" : ""}
               ORDER BY s.created_at DESC LIMIT 200`,
             bkid ? [adminId, bkid] : [adminId]));
+          for (const r of rows) {
+            try { r.versions = r.versions ? JSON.parse(r.versions) : []; }
+            catch (_) { r.versions = []; }
+            r.expires_bj = bjTime(r.expires_at);
+          }
           return j({ ok: true, shares: rows }, 200, origin);
         }
 
@@ -9985,6 +10090,16 @@ export default {
           let b = {};
           try { b = await req.json(); } catch (_) { /* 空 body */ }
           const bookId = Number(b.book_id || 1);
+          /* 2026-12-19 测试报告 P2-5：已删的书仍能发码（接口 ok，读者 claim 才 404）。
+           * 发码前先确认书还在，别造一批注定用不了的码。 */
+          {
+            const bk = rowsToObjs(await sql(env,
+              "SELECT id FROM books WHERE id=? AND admin_id=?", [bookId, adminId]))[0];
+            if (!bk) {
+              return j({ ok: false, code: "BOOK_NOT_FOUND",
+                         error: "这本书不存在（可能已被删除），不能发码" }, 404, origin);
+            }
+          }
           const raw = Array.isArray(b.qqs) ? b.qqs : [b.qq];
           /* 上限统一 200（与 preview 一致），并且**先剔黑名单**：
            * 以前只在前端 preview 里剔，直接打接口仍会给被拉黑的人生成一批永远用不了的废码。 */
@@ -11545,21 +11660,47 @@ export default {
         await ensureNetdisk(env);
         const row = rowsToObjs(await sql(env, "SELECT * FROM netdisk_shares WHERE id=?", [id]))[0];
         if (!row) return j({ ok: false, error: "not found" }, 404, origin);
-        let dl = "", key = "";
+        const bk = rowsToObjs(await sql(env, "SELECT title FROM books WHERE id=?", [row.book_id]))[0] || {};
+        let files = [];
         if (row.status === "pending") {
-          const f = rowsToObjs(await sql(env,
-            "SELECT r2_key FROM files WHERE admin_id=? AND book_id=? AND qq=? ORDER BY id DESC LIMIT 1",
-            [row.admin_id, row.book_id, row.qq]))[0];
-          key = f && f.r2_key ? String(f.r2_key) : "";
-          if (key) {
+          /* 这本书这个人的全部当前版本成品（多版本：手机版/Kindle 等都要传）。
+           * 排序按版本号，**最后一个 = 最末尾**（分享链接给最末尾那个）。 */
+          const fs = rowsToObjs(await sql(env,
+            `SELECT f.r2_key, f.version_id, f.size, bv.filename, bv.label, bv.version_no
+               FROM files f
+               LEFT JOIN book_versions bv ON bv.id = f.version_id
+              WHERE f.admin_id=? AND f.book_id=? AND f.qq=?
+              ORDER BY COALESCE(bv.version_no, 0) ASC, f.id ASC`,
+            [row.admin_id, row.book_id, row.qq]));
+          const multi = fs.length > 1;
+          for (const f of fs) {
+            const key = String(f.r2_key || "");
+            if (!key) continue;
             const tk = await makeToken(env, "netdiskdl", key, 1800);
-            dl = `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(key)}&t=${encodeURIComponent(tk)}&nd=1`;
+            const base = String(f.filename || row.filename || "book.epub").replace(/\.epub$/i, "");
+            const tag = String(f.label || ("v" + (f.version_no || 1))).trim();
+            files.push({
+              version_id: f.version_id ? Number(f.version_id) : null,
+              label: String(f.label || ""),
+              filename: (multi ? (base + "_" + tag + ".epub") : (f.filename || row.filename || "book.epub")),
+              size: Number(f.size || 0), r2_key: key,
+              download_url: `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(key)}&t=${encodeURIComponent(tk)}&nd=1`,
+            });
           }
         }
+        const firstDl = files.length ? files[0].download_url : "";
+        let remoteIds = [];
+        try {
+          const vs = row.versions ? JSON.parse(row.versions) : [];
+          remoteIds = (vs || []).map((v) => String(v && v.remote_id || "")).filter(Boolean);
+        } catch (_) { remoteIds = []; }
+        if (!remoteIds.length && row.remote_id) remoteIds = [String(row.remote_id)];
         return j({ ok: true, id: row.id, status: row.status, filename: row.filename,
                    size: row.size, book_id: row.book_id, qq: row.qq,
+                   book_title: String(bk.title || ""),
                    mode: url.searchParams.get("mode") || "upload",
-                   remote_id: row.remote_id || "", download_url: dl, r2_key: key,
+                   remote_id: row.remote_id || "", remote_ids: remoteIds, download_url: firstDl,
+                   files, r2_key: files.length ? files[0].r2_key : "",
                    provider: row.provider || "lanzou" }, 200, origin);
       }
       if (p === "/api/netdisk/cb" && req.method === "POST") {
@@ -11572,7 +11713,13 @@ export default {
         const row = rowsToObjs(await sql(env, "SELECT * FROM netdisk_shares WHERE id=?", [id]))[0];
         if (!row) return j({ ok: false, error: "not found" }, 404, origin);
         const mode = String(b.mode || "upload");
+        /* 2026-12-19 测试报告 P2-1：token 30 分钟内可重放，能把已发出的 share_url 改成别的。
+         * 回调只在"该状态允许"时受理：upload 只能 pending→ready/failed；delete 只能 deleting→删/回滚。
+         * 已终态（ready/failed）再来 cb 一律 409，重放改不了任何东西。 */
         if (mode === "delete") {
+          if (row.status !== "deleting") {
+            return j({ ok: false, code: "STALE", error: "任务不在删除中（可能已处理）" }, 409, origin);
+          }
           if (b.ok) {
             await sql(env, "DELETE FROM netdisk_shares WHERE id=?", [id]);
             return j({ ok: true, deleted: true }, 200, origin);
@@ -11582,21 +11729,34 @@ export default {
             [String(b.error || "删除失败").slice(0, 200), id]);
           return j({ ok: true, deleted: false }, 200, origin);
         }
-        if (!b.ok || !b.share_url) {
+        if (row.status !== "pending") {
+          return j({ ok: false, code: "STALE", error: "任务已处理过（不接受重复回调）" }, 409, origin);
+        }
+        /* 多版本：b.versions = [{version_id,filename,remote_id,share_url,share_pwd}]，
+         * 主链接 = 最末尾（数组最后一个）；兼容旧的单文件 b.share_url。 */
+        let versions = Array.isArray(b.versions) ? b.versions.filter((v) => v && v.share_url) : [];
+        if (!versions.length && b.ok && b.share_url) {
+          versions = [{ version_id: row.version_id || null, filename: row.filename || "",
+                        remote_id: String(b.remote_id || ""), share_url: String(b.share_url),
+                        share_pwd: String(b.share_pwd || "") }];
+        }
+        if (!b.ok || !versions.length) {
           await sql(env,
             "UPDATE netdisk_shares SET status='failed', error=?, updated_at=datetime('now') WHERE id=?",
             [String(b.error || "上传失败").slice(0, 300), id]);
           return j({ ok: true, failed: true }, 200, origin);
         }
+        const primary = versions[versions.length - 1];
         /* 默认 1 天有效；到期由 Actions 定时清理删蓝奏文件 */
         const days = Math.max(1, Math.min(30, Number(b.expire_days || 1)));
         const exp = new Date(Date.now() + days * 86400000).toISOString().slice(0, 19).replace("T", " ");
         await sql(env,
           `UPDATE netdisk_shares SET status='ready', share_url=?, share_pwd=?, remote_id=?,
-                  expires_at=?, error=NULL, updated_at=datetime('now') WHERE id=?`,
-          [String(b.share_url).slice(0, 500), String(b.share_pwd || "").slice(0, 20),
-           String(b.remote_id || "").slice(0, 100), exp, id]);
-        return j({ ok: true, status: "ready", expires_at: exp }, 200, origin);
+                  versions=?, expires_at=?, error=NULL, updated_at=datetime('now') WHERE id=?`,
+          [String(primary.share_url).slice(0, 500), String(primary.share_pwd || "").slice(0, 20),
+           String(primary.remote_id || "").slice(0, 100),
+           JSON.stringify(versions).slice(0, 4000), exp, id]);
+        return j({ ok: true, status: "ready", expires_at: exp, versions: versions.length }, 200, origin);
       }
       if (p === "/api/netdisk/health" && req.method === "POST") {
         const tok = (url.searchParams.get("t") || req.headers.get("X-Watchdog") || "").trim();
@@ -11627,7 +11787,17 @@ export default {
                OR status='deleting'
             ORDER BY created_at ASC LIMIT 50`));
         /* 每条带一个回调 token：定时清理脚本删完蓝奏文件要回来销账 */
-        for (const r of rows) r.cb = await makeToken(env, "netdisk", String(r.id), 1800);
+        for (const r of rows) {
+          r.cb = await makeToken(env, "netdisk", String(r.id), 1800);
+          /* 多版本：每条带所有版本的 remote_id，清理时全删 */
+          let rids = [];
+          try {
+            const vs = r.versions ? JSON.parse(r.versions) : [];
+            rids = (vs || []).map((v) => String(v && v.remote_id || "")).filter(Boolean);
+          } catch (_) { rids = []; }
+          if (!rids.length && r.remote_id) rids = [String(r.remote_id)];
+          r.remote_ids = rids;
+        }
         return j({ ok: true, items: rows }, 200, origin);
       }
 
