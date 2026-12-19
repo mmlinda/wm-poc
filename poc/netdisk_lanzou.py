@@ -85,7 +85,16 @@ def lanzou_client():
     lzy = LanZouCloud()
     code = lzy.login_by_cookie(ck)
     if code != LanZouCloud.SUCCESS:
-        raise RuntimeError("蓝奏 Cookie 登录失败 code=%s（Cookie 过期/不完整，重新复制）" % code)
+        # 诊断：把 cookie 键名 + account.php 片段打出来（不含值），方便判断缺什么/是否登录页
+        try:
+            log("cookie 键名: %s（共 %d 个）" % (sorted(ck.keys()), len(ck)))
+            html = lzy._get(lzy._account_url)
+            txt = (html.text if html is not None else "")
+            log("account.php 状态=%s 片段=%s" % (
+                getattr(html, "status_code", "?"), txt[:300].replace("\n", " ").replace("\r", " ")))
+        except Exception as _e:  # noqa: BLE001
+            log("诊断异常: %s" % _e)
+        raise RuntimeError("蓝奏 Cookie 登录失败 code=%s（Cookie 过期/不完整，或键名不对）" % code)
     return lzy
 
 
