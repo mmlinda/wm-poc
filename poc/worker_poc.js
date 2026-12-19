@@ -4857,6 +4857,13 @@ function loadCodes(){
   // （运营 2026-12-01 反馈：切书后列表和状态还串着别的书）。
   var bid = Number(S.bookId || 0);
   var seq = ++_codeSeq;
+  /* 2026-12-19 P2-8：慢网时给 loading 占位（旧列表不闪掉，只在顶部提示） */
+  try {
+    var cl = $("codeList");
+    if (cl && !cl.querySelector(".code-loading")) {
+      cl.insertAdjacentHTML("afterbegin", '<div class="empty code-loading">加载中…</div>');
+    }
+  } catch (_) { /* 忽略 */ }
   return api("/api/admin/codes?q=" + encodeURIComponent(q) +
              (bid ? "&book_id=" + bid : ""))
     .then(function(r){
@@ -5866,7 +5873,9 @@ function pmRender() {
       return '<label class="chk" style="display:block;margin:4px 0 4px 2px">' +
         '<input type="checkbox" class="pmbk" data-bid="' + b.id + '"> ' +
         '<b>' + esc(b.title) + '</b> ' +
-        (b.link ? '<span class="tag on">有链接</span>' : '<span class="tag off">无链接</span>') +
+        (b.open
+          ? (b.link ? '<span class="tag on">可交付</span>' : '<span class="tag off">无有效链接</span>')
+          : '<span class="tag bad">已关闭/未开放</span>') +
         '</label>';
     }).join("");
 }
@@ -5890,11 +5899,16 @@ if ($("pmLoad")) $("pmLoad").onclick = function () {
   api("/api/admin/qq/books?qq=" + encodeURIComponent(qq)).then(function (r) {
     var d = r.data || {};
     if (!d.ok) { if ($("pmInfo")) $("pmInfo").textContent = d.error || "查询失败"; return; }
-    PM.qq = qq; PM.books = d.books || [];
+    PM.qq = qq; PM.books = d.books || []; PM.whitelist = d.whitelist_only || [];
     pmRender();
+    var wl = (PM.whitelist || []).length
+      ? '<div class="sub">另有 ' + PM.whitelist.length + ' 本书只按固定 QQ 白名单分享，加组不会自动包含：' +
+        PM.whitelist.map(function (x) { return "《" + esc(x.title) + "》"; }).join("") +
+        '（要包含请到该书分享设置改成按组，或把 TA 加进白名单）</div>'
+      : "";
     if ($("pmInfo")) $("pmInfo").innerHTML = 'QQ <b>' + esc(qq) + '</b> 所在组：' +
       ((d.groups || []).length ? d.groups.map(function (g) { return esc(g.name); }).join("、") : "（没有分组）") +
-      ' · 可分享 <b>' + pmShareable().length + '</b> 本（默认都不勾，请勾选这次要打标交付的书）';
+      ' · 可分享 <b>' + pmShareable().length + '</b> 本（默认都不勾，请勾选这次要打标交付的书）' + wl;
     if ($("pmOut")) $("pmOut").innerHTML = "";
     if ($("pmList")) { $("pmList").style.display = "none"; $("pmList").value = ""; }
   }, function () { if ($("pmInfo")) $("pmInfo").textContent = "网络异常"; });
@@ -5960,13 +5974,14 @@ function pmMakeList() {
   var parts = [], missing = [];
   PM.books.forEach(function (b) {
     if (sel.indexOf(b.id) < 0) return;
-    if (b.link && b.link.url) parts.push(b.title + "\\n" + b.link.url);
-    else missing.push(b.title);
+    if (b.link && b.link.url && b.open) parts.push(b.title + "\\n" + b.link.url);
+    else if (!b.open) missing.push(b.title + "（已关闭/未开放分享）");
+    else missing.push(b.title + "（无有效链接）");
   });
   var txt = parts.join("\\n\\n") + (parts.length ? "\\n" : "");
   var ta = $("pmList"); if (ta) { ta.style.display = "block"; ta.value = txt; }
   if ($("pmOut")) $("pmOut").innerHTML = (parts.length ? "交付清单 " + parts.length + " 本（已填入下方，可「复制全部」）" : "所选书都没有有效分享链接") +
-    (missing.length ? '<div class="bad">缺少有效分享链接：' + esc(missing.join("、")) + '（去该书「分享链接」生成）</div>' : "");
+    (missing.length ? '<div class="bad">以下书不出现在清单里：' + esc(missing.join("、")) + '（去该书分享设置处理）</div>' : "");
 }
 
 if ($("pmMakeList")) $("pmMakeList").onclick = function () { if (!PM.qq) { toast("先查 QQ", "err"); return; } pmMakeList(); };
@@ -9431,7 +9446,9 @@ export default {
             /* 有码的在前，未发码的在后 */
             list.sort((a, b) => (a.no_code ? 1 : 0) - (b.no_code ? 1 : 0));
           }
-          return j({ ok: true, total: scopeBook ? list.length : totalN, shown: list.length,
+          /* 2026-12-19 测试报告 P2-3：scopeBook 但书无范围（scopeQQs=null）时 list 被 LIMIT 300 截断，
+           * total 若取 list.length 就永远显示"共 300"。只有"按书且有明确范围"才是完整名单。 */
+          return j({ ok: true, total: (scopeBook && scopeQQs) ? list.length : totalN, shown: list.length,
                      scoped: scopeBook ? "book" : "qq",
                      book_id: scopeBook ? Number(scopeBook.id) : undefined,
                      book_title: scopeBook ? scopeBook.title : undefined,
@@ -9905,7 +9922,11 @@ export default {
               WHERE r.admin_id=? AND r.qq=? ORDER BY g.sort, g.id`, [adminId, qq]));
           const gnames = gs.map((g) => String(g.name || "").trim()).filter(Boolean);
           const bks = rowsToObjs(await sql(env,
-            "SELECT id, title, share_status, share_scope FROM books WHERE admin_id=? ORDER BY id", [adminId]));
+            `SELECT id, title, share_status, share_scope,
+                    (share_status='open'
+                     AND (share_open_at IS NULL OR share_open_at <= datetime('now'))
+                     AND (share_close_at IS NULL OR share_close_at > datetime('now'))) AS is_open
+               FROM books WHERE admin_id=? ORDER BY id`, [adminId]));
           const myGids = new Set(gs.map((g) => Number(g.id)));
           const lks = rowsToObjs(await sql(env,
             `SELECT book_id, id, exp FROM book_links
@@ -9935,13 +9956,26 @@ export default {
             const l = linkMap.get(Number(b.id));
             return {
               id: Number(b.id), title, share_status: b.share_status || "",
+              open: Number(b.is_open) === 1,
               in_group: inGroup,
               link: l ? { id: l.id, url: `${env.PUBLIC_BASE}/s/${l.id}`,
                           exp: l.exp, exp_bj: bjTime(l.exp) } : null,
             };
           });
+          /* 白名单书提示：书的范围只有固定 QQ 白名单（没有组），加组不会把他带进来 */
+          const whitelistOnly = [];
+          for (const b of bks) {
+            let sc = null;
+            try { sc = b.share_scope ? JSON.parse(b.share_scope) : null; } catch (_) { sc = null; }
+            const wq = sc && (sc.qqs || []).length && !(sc.groups || []).length;
+            if (!wq) continue;
+            if ((sc.qqs || []).map(String).indexOf(qq) >= 0) continue;
+            const t = String(b.title || "");
+            const nameHit = gnames.some((n) => n === t || n.indexOf(t) >= 0 || (t && t.indexOf(n) >= 0));
+            if (!nameHit) whitelistOnly.push({ id: Number(b.id), title: t });
+          }
           return j({ ok: true, qq, groups: gs.map((g) => ({ id: Number(g.id), name: String(g.name) })),
-                     books }, 200, origin);
+                     books, whitelist_only: whitelistOnly }, 200, origin);
         }
 
         /* 一个 QQ 一次加入多个分组（已在该组的跳过并返回） */
@@ -11441,7 +11475,7 @@ export default {
           // 不区分"QQ 不在名单"和"码错了"，防枚举
           if (!codeRow || normCode(codeRow.code, env) !== rawCode) {
             return j({ ok: false, code: "BAD_CREDENTIALS",
-                       error: "QQ 号或领取码不对" }, 403, origin);
+                       error: "QQ 号或领取码不对（如还没收到领取码，请联系发放人）" }, 403, origin);
           }
           if (codeRow.status !== "active") {
             return j({ ok: false, code: "CODE_REVOKED",
@@ -12059,9 +12093,12 @@ export default {
             const tk = await makeToken(env, "netdiskdl", key, 1800);
             const base = String(f.filename || row.filename || "book.epub").replace(/\.epub$/i, "");
             const tag = String(f.label || ("v" + (f.version_no || 1))).trim();
-            /* 原名里已带标签（如 "..._V1.1"）就别再拼一遍，否则 "X_V1.1_X_V1.1.epub" */
-            const fname = multi ? ((base.indexOf(tag) >= 0 ? base : (base + "_" + tag)) + ".epub")
-                                : (f.filename || row.filename || "book.epub");
+            /* 原名里已带标签（如 "..._V1.1"）就别再拼一遍，否则 "X_V1.1_X_V1.1.epub"；
+             * 再加北京时间戳 _YYYYMMDDHHmm，避免重传同名文件互相覆盖（蓝奏同名会冲突）。 */
+            const stamp = bjTime(new Date().toISOString().slice(0, 19).replace("T", " "))
+              .replace(/[^0-9]/g, "").slice(0, 12);
+            const stem = multi ? (base.indexOf(tag) >= 0 ? base : (base + "_" + tag)) : base;
+            const fname = stem + "_" + stamp + ".epub";
             files.push({
               version_id: f.version_id ? Number(f.version_id) : null,
               label: String(f.label || ""),
