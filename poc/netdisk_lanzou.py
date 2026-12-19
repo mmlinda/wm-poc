@@ -86,15 +86,19 @@ def lanzou_client():
     code = lzy.login_by_cookie(ck)
     if code != LanZouCloud.SUCCESS:
         # 诊断：把 cookie 键名 + account.php 片段打出来（不含值），方便判断缺什么/是否登录页
+        diag = ""
         try:
-            log("cookie 键名: %s（共 %d 个）" % (sorted(ck.keys()), len(ck)))
+            diag = "keys=%s" % ",".join(sorted(ck.keys()))
             html = lzy._get(lzy._account_url)
             txt = (html.text if html is not None else "")
-            log("account.php 状态=%s 片段=%s" % (
-                getattr(html, "status_code", "?"), txt[:300].replace("\n", " ").replace("\r", " ")))
+            diag += " | http=%s | %s" % (
+                getattr(html, "status_code", "?"),
+                " ".join(txt[:160].split()))
         except Exception as _e:  # noqa: BLE001
-            log("诊断异常: %s" % _e)
-        raise RuntimeError("蓝奏 Cookie 登录失败 code=%s（Cookie 过期/不完整，或键名不对）" % code)
+            diag += " | 诊断异常=%s" % _e
+        log("诊断: " + diag)
+        # 诊断信息随 error 回写库，运营在「网盘备用链接」的状态行就能看到，不用翻 Actions 日志
+        raise RuntimeError("蓝奏 Cookie 登录失败 code=%s | %s" % (code, diag))
     return lzy
 
 
