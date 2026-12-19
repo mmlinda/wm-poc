@@ -9882,7 +9882,8 @@ export default {
               WHERE r.admin_id=? AND r.qq=? ORDER BY g.sort, g.id`, [adminId, qq]));
           const gnames = gs.map((g) => String(g.name || "").trim()).filter(Boolean);
           const bks = rowsToObjs(await sql(env,
-            "SELECT id, title, share_status FROM books WHERE admin_id=? ORDER BY id", [adminId]));
+            "SELECT id, title, share_status, share_scope FROM books WHERE admin_id=? ORDER BY id", [adminId]));
+          const myGids = new Set(gs.map((g) => Number(g.id)));
           const lks = rowsToObjs(await sql(env,
             `SELECT book_id, id, exp FROM book_links
               WHERE admin_id=? AND revoked=0 AND exp > datetime('now')
@@ -9894,8 +9895,20 @@ export default {
           }
           const books = bks.map((b) => {
             const title = String(b.title || "");
-            const inGroup = gnames.some((n) =>
-              n === title || n.indexOf(title) >= 0 || (title && title.indexOf(n) >= 0));
+            /* 书↔组：首选 books.share_scope.groups（书的分享范围指定了哪些组），
+             * 这个 QQ 在那些组里 → 这本书就该发给他；没设范围再退回"组名≈书名"。 */
+            let sc = null;
+            try { sc = b.share_scope ? JSON.parse(b.share_scope) : null; } catch (_) { sc = null; }
+            let inGroup = false;
+            if (sc) {
+              const sgs = (sc.groups || []).map(Number).filter(Boolean);
+              if (sgs.some((id) => myGids.has(id))) inGroup = true;
+              if (!inGroup && (sc.qqs || []).map(String).indexOf(qq) >= 0) inGroup = true;
+            }
+            if (!inGroup) {
+              inGroup = gnames.some((n) =>
+                n === title || n.indexOf(title) >= 0 || (title && title.indexOf(n) >= 0));
+            }
             const l = linkMap.get(Number(b.id));
             return {
               id: Number(b.id), title, share_status: b.share_status || "",
