@@ -129,12 +129,11 @@ def _find_fid(lzy, name):
 
 
 def _upload_raw(ck, path, filename):
-    """自己走 multipart 上传到 fileup.php：lanzou-api 的 upload_file 会把
-    requests 异常全吞成 code=9（NETWORK_ERROR），看不到到底超时/被拒/返回了什么。
-    这里直接发，失败把 status/body/异常 原样抛出给回调显示。"""
+    """按 AList 当前蓝奏驱动实现：PC 端 HTML5 上传（html5up.php）。
+    旧 fileup.php 已 404。表单：task=1 vie=2 ve=2 id=WU_FILE_0 name=... folder_id_bb_n=-1
+    + upload_file（multipart）；返回 {"zt":1,"text":[{"id":"..."}]}。
+    主域 pc.woozooo.com，失败换 up.woozooo.com。"""
     import requests as _rq
-    sess = _rq.Session()
-    sess.cookies.update(ck)
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -143,24 +142,40 @@ def _upload_raw(ck, path, filename):
         "Accept-Language": "zh-CN,zh;q=0.9",
     }
     data = {"task": "1", "vie": "2", "ve": "2", "id": "WU_FILE_0",
-            "folder_id_bb_n": "-1", "name": filename}
-    with open(path, "rb") as fh:
-        files = {"upload_file": (filename, fh, "application/octet-stream")}
-        r = sess.post("https://pc.woozooo.com/fileup.php", data=data, files=files,
-                      headers=headers, timeout=600)
-    log("fileup http=%s body=%s" % (r.status_code, " ".join(r.text[:200].split())))
-    if r.status_code != 200:
-        raise RuntimeError("fileup HTTP %s: %s" % (r.status_code, " ".join(r.text[:150].split())))
-    try:
-        j = r.json()
-    except Exception:  # noqa: BLE001
-        raise RuntimeError("fileup 非 JSON: " + " ".join(r.text[:180].split()))
-    if str(j.get("zt")) != "1":
-        raise RuntimeError("fileup zt=%s info=%s" % (j.get("zt"), str(j.get("info"))[:120]))
-    fid = int(j["text"][0]["id"])
-    if not fid:
-        raise RuntimeError("fileup 返回没有 id")
-    return fid
+            "name": filename, "folder_id_bb_n": "-1"}
+    last = ""
+    for base in ("https://pc.woozooo.com", "https://up.woozooo.com"):
+        sess = _rq.Session()
+        sess.cookies.update(ck)
+        try:
+            with open(path, "rb") as fh:
+                files = {"upload_file": (filename, fh, "application/octet-stream")}
+                r = sess.post(base + "/html5up.php", data=data, files=files,
+                              headers=headers, timeout=600)
+        except Exception as e:  # noqa: BLE001
+            last = "%s 异常 %r" % (base, e)
+            log("html5up %s" % last)
+            continue
+        log("html5up %s http=%s body=%s" % (base, r.status_code, " ".join(r.text[:220].split())))
+        if r.status_code != 200:
+            last = "%s HTTP %s: %s" % (base, r.status_code, " ".join(r.text[:140].split()))
+            continue
+        try:
+            jj = r.json()
+        except Exception:  # noqa: BLE001
+            last = "%s 非 JSON: %s" % (base, " ".join(r.text[:160].split()))
+            continue
+        if str(jj.get("zt")) != "1":
+            last = "%s zt=%s info=%s" % (base, jj.get("zt"), str(jj.get("info"))[:120])
+            continue
+        try:
+            fid = int(jj["text"][0]["id"])
+        except Exception:  # noqa: BLE001
+            last = "%s 返回无 id: %s" % (base, " ".join(r.text[:160].split()))
+            continue
+        if fid:
+            return fid
+    raise RuntimeError("蓝奏上传失败: " + (last or "未知"))
 
 
 def lanzou_client_soft(ck):
