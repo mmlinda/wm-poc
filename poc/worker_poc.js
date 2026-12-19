@@ -1256,6 +1256,306 @@ async function dispatch(env, batchId, cbToken, simulate = "") {
  * 流程：运营点【网盘分享】→ Worker 建 netdisk_shares(pending) → dispatch netdisk.yml
  *      → Actions 拉 R2 成品 → 蓝奏脚本上传 + 建 1 天分享 → 回调 Worker 写 share_url
  *      → 前端轮询拿到链接。到期由 Actions 每天定时清理（删蓝奏文件）。 */
+/* ---------- 2026-12-19：书单管理 + 公开书单（/books/<token>） ---------- */
+let _catalogReady = false;
+async function ensureCatalog(env) {
+  if (_catalogReady) return;
+  await sqlMany(env, [
+    { q: `CREATE TABLE IF NOT EXISTS catalog_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER NOT NULL,
+        book_id INTEGER, title TEXT NOT NULL, author TEXT DEFAULT '', ctype TEXT DEFAULT '',
+        ver TEXT DEFAULT '', is_free INTEGER DEFAULT 0, price REAL DEFAULT 0,
+        promo_price REAL, in_bundle INTEGER DEFAULT 0, bundle_id INTEGER,
+        note TEXT DEFAULT '', cover_url TEXT DEFAULT '', previews TEXT DEFAULT '',
+        active INTEGER DEFAULT 1, sort INTEGER DEFAULT 0,
+        created_at TEXT, updated_at TEXT)`, args: [] },
+    { q: `CREATE TABLE IF NOT EXISTS bundle_groups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER NOT NULL,
+        name TEXT NOT NULL, price REAL DEFAULT 0, active INTEGER DEFAULT 1,
+        sort INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT)`, args: [] },
+    { q: `CREATE TABLE IF NOT EXISTS catalog_links (
+        id TEXT PRIMARY KEY, admin_id INTEGER NOT NULL, token TEXT NOT NULL,
+        note TEXT DEFAULT '', status TEXT DEFAULT 'active', expires_at TEXT,
+        hits INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT)`, args: [] },
+    { q: "CREATE INDEX IF NOT EXISTS ix_ci_admin ON catalog_items(admin_id, sort, id)", args: [] },
+    { q: "CREATE INDEX IF NOT EXISTS ix_cl_token ON catalog_links(token)", args: [] },
+  ]);
+  _catalogReady = true;
+}
+const catNow = () => new Date().toISOString().slice(0, 19).replace("T", " ");
+function catRandHex(n) {
+  const a = new Uint8Array(n); crypto.getRandomValues(a);
+  return [...a].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function catOut(r) {
+  let pv = [];
+  try { pv = JSON.parse(r.previews || "[]"); if (!Array.isArray(pv)) pv = []; } catch (_) { pv = []; }
+  return {
+    id: Number(r.id), book_id: r.book_id == null ? null : Number(r.book_id),
+    title: String(r.title || ""), author: String(r.author || ""), ctype: String(r.ctype || ""),
+    ver: String(r.ver || ""), is_free: Number(r.is_free) === 1, price: Number(r.price || 0),
+    promo_price: r.promo_price == null || r.promo_price === "" ? null : Number(r.promo_price),
+    in_bundle: Number(r.in_bundle) === 1, bundle_id: r.bundle_id == null ? null : Number(r.bundle_id),
+    note: String(r.note || ""), cover_url: String(r.cover_url || ""),
+    previews: pv.map(String).filter(Boolean).slice(0, 20),
+    active: Number(r.active) === 1, sort: Number(r.sort || 0),
+  };
+}
+function catBundleOut(b) {
+  return { id: Number(b.id), name: String(b.name || ""), price: Number(b.price || 0),
+           active: Number(b.active) === 1, sort: Number(b.sort || 0) };
+}
+function catLinkOut(l, base) {
+  const expired = l.status === "active" && !!l.expires_at && String(l.expires_at) <= catNow();
+  return { id: String(l.id), token: String(l.token), note: String(l.note || ""),
+           status: String(l.status || "active"), expires_at: l.expires_at || "",
+           hits: Number(l.hits || 0), created_at: l.created_at, updated_at: l.updated_at,
+           expired, url: `${base}/books/${l.token}` };
+}
+/* 把请求体套到现有记录（cur）上，得到要落库的规范化字段；PATCH 只改传了的 */
+function catApply(cur, b) {
+  const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+  const pick = (k) => (has(k) ? b[k] : cur[k]);
+  const num = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
+  let promo = pick("promo_price");
+  promo = (promo === null || promo === undefined || promo === "") ? null : num(promo, null);
+  let bundleId = pick("bundle_id");
+  bundleId = (bundleId === null || bundleId === undefined || bundleId === "") ? null : Number(bundleId);
+  const inBundle = !!pick("in_bundle");
+  if (!inBundle) bundleId = null;
+  const pvRaw = pick("previews");
+  let pv = [];
+  if (Array.isArray(pvRaw)) pv = pvRaw.map(String).map((x) => x.trim()).filter(Boolean);
+  else pv = String(pvRaw || "").split(/\n+/).map((x) => x.trim()).filter(Boolean);
+  return {
+    title: String(pick("title") || "").trim().slice(0, 80) || cur.title || "未命名",
+    author: String(pick("author") || "").trim().slice(0, 60),
+    ctype: String(pick("ctype") || "").trim().slice(0, 20),
+    ver: String(pick("ver") || "").trim().slice(0, 40),
+    is_free: pick("is_free") ? 1 : 0,
+    price: Math.max(0, num(pick("price"), 0)),
+    promo_price: promo === null ? null : Math.max(0, promo),
+    in_bundle: inBundle ? 1 : 0,
+    bundle_id: bundleId,
+    note: String(pick("note") || "").slice(0, 200),
+    cover_url: String(pick("cover_url") || "").trim().slice(0, 500),
+    previews: pv.slice(0, 20),
+    active: pick("active") ? 1 : 0,
+  };
+}
+async function catSaveItem(env, adminId, id, f) {
+  await sql(env, `UPDATE catalog_items SET title=?, author=?, ctype=?, ver=?, is_free=?, price=?,
+      promo_price=?, in_bundle=?, bundle_id=?, note=?, cover_url=?, previews=?, active=?,
+      updated_at=datetime('now') WHERE id=? AND admin_id=?`,
+    [f.title, f.author, f.ctype, f.ver, f.is_free, f.price, f.promo_price, f.in_bundle,
+     f.bundle_id, f.note, f.cover_url, JSON.stringify(f.previews || []), f.active, id, adminId]);
+}
+/* ---------- 2026-12-19：公开书单页模板（/books/<token>） ----------
+ * 纯静态外壳 + 前端 fetch('/api/catalog/<token>') 渲染；不含任何管理端入口/内部字段。 */
+const CAT_PAGE_TPL = [
+'<!doctype html><html lang="zh-CN"><head>',
+'<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
+'<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex,nofollow">',
+'<title>休休书屋 · 书单</title><style>',
+'*{box-sizing:border-box}',
+'body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:#f4f2ec;color:#2b2b2b;-webkit-text-size-adjust:100%;overflow-x:hidden}',
+'.wrap{max-width:520px;margin:0 auto;padding:0 12px 96px}',
+'header{text-align:center;padding:18px 0 6px;font-size:22px;font-weight:800}',
+'header small{display:block;font-size:12px;color:#888;font-weight:400;margin-top:4px}',
+'.tip{background:#fbf3e2;color:#7a5a12;font-size:12px;padding:8px 10px;border-radius:8px;line-height:1.5}',
+'.search{margin:10px 0 8px}',
+'.search input{width:100%;padding:10px 12px;border:1px solid #e7e2d8;border-radius:10px;font-size:14px;background:#fff;outline:none}',
+'.chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;-webkit-overflow-scrolling:touch}',
+'.chips button{flex:none;border:1px solid #e7e2d8;background:#fff;border-radius:16px;padding:6px 14px;font-size:13px;color:#555}',
+'.chips button.on{background:#1f2f4f;color:#fff;border-color:#1f2f4f}',
+'h3.sec{font-size:14px;margin:16px 0 8px;padding:6px 10px;border-radius:6px;color:#fff}',
+'h3.free{background:#2f8f4e} h3.paid{background:#c66a1b} h3.bun{background:#1f2f4f}',
+'.card{background:#fff;border:1px solid #e7e2d8;border-radius:10px;margin-bottom:8px;padding:8px;display:flex;gap:8px;align-items:flex-start}',
+'.cover{width:44px;height:60px;border-radius:4px;object-fit:cover;background:#eee;flex:none}',
+'.cover.none{display:flex;align-items:center;justify-content:center;font-size:10px;color:#aaa;text-align:center;line-height:1.2}',
+'.card .body{flex:1;min-width:0}',
+'.card .ttl{font-weight:700;font-size:14px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;word-break:break-all}',
+'.tag{font-size:11px;padding:1px 6px;border-radius:4px;background:#eef1f6;color:#456;flex:none}',
+'.tag.free{background:#e6f4ea;color:#2f8f4e} .tag.bundle{background:#e8eefc;color:#2b4fa8} .tag.nobun{background:#f3ece2;color:#8a5a1b}',
+'.price{color:#c0392b;font-weight:700;font-size:14px} .price del{font-weight:400;font-size:11px;color:#aaa;margin-left:4px}',
+'.meta{font-size:12px;color:#888;margin-top:2px;line-height:1.5;word-break:break-all}',
+'.note{font-size:12px;color:#8a6d3b;margin-top:2px;word-break:break-all}',
+'.pvbtn{border:1px solid #e7e2d8;background:#fafafa;border-radius:6px;font-size:11px;padding:2px 6px;color:#555}',
+'.row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+'.bundlebox{background:#fff;border:1px solid #e7e2d8;border-radius:10px;padding:10px;margin-bottom:8px;font-size:13px;line-height:1.6}',
+'.bundlebox b{font-size:14px}',
+'.calc{background:#f6f1e7;border:1px solid #e7e2d8;border-radius:10px;padding:10px;font-size:13px;line-height:1.8}',
+'.calc .l{display:flex;justify-content:space-between;gap:8px}',
+'.calc .l span:first-child{min-width:0;word-break:break-all}',
+'.calc .total{display:flex;justify-content:space-between;font-weight:800;font-size:15px;border-top:1px dashed #d9d2c3;margin-top:6px;padding-top:6px}',
+'.hint{font-size:11px;color:#888;line-height:1.6;margin-top:6px}',
+'.bottom{position:fixed;left:0;right:0;bottom:0;background:#fbf7ef;border-top:1px solid #e7e2d8;padding:8px 12px;display:flex;align-items:center;gap:8px;max-width:520px;margin:0 auto}',
+'.bottom .s{font-size:13px;flex:1} .bottom .s b{color:#c0392b;font-size:15px}',
+'.bottom button{border:0;background:#1f2f4f;color:#fff;border-radius:8px;padding:9px 12px;font-size:13px;flex:none}',
+'.empty{text-align:center;color:#888;padding:28px 0;font-size:13px}',
+'.modal{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.85);display:flex;align-items:center;justify-content:center;z-index:9}',
+'.modal.hide{display:none}',
+'.modal img{max-width:92vw;max-height:82vh;border-radius:6px;background:#222}',
+'.modal .x{position:absolute;top:14px;right:18px;color:#fff;font-size:26px;line-height:1;background:none;border:0}',
+'.modal .nav{position:absolute;top:50%;margin-top:-18px;color:#fff;background:rgba(255,255,255,.15);border:0;border-radius:50%;width:36px;height:36px;font-size:18px}',
+'.modal .prev{left:10px} .modal .next{right:10px}',
+'</style></head><body>',
+'<div class="wrap">',
+'<header>休休书屋<small>书单 · 共 <span id="cnt">-</span> 本</small></header>',
+'<div class="tip">勾选书籍后自动计算金额 ｜ 免费书不计价 ｜ 打包组需集齐对应书目享打包价</div>',
+'<div class="search"><input id="q" placeholder="搜索书名 / 作者 / 类型"></div>',
+'<div class="chips" id="chips"></div>',
+'<main id="main"><div class="empty">加载中…</div></main>',
+'<div id="calc"></div>',
+'<div class="hint">1. 免费书勾选不计价　2. 打包组内书全部勾选才享打包价，未集齐按单本价累加　3. 不参与打包的书按单本价　4. 本页仅用于价格试算说明，不提供真实购买</div>',
+'</div>',
+'<div class="bottom"><div class="s">已选 <b id="bN">0</b> 本 / 预估金额 <b id="bT">¥0</b></div><button id="copyBtn">复制选书清单</button></div>',
+'<div class="modal hide" id="pv"><button class="x" id="pvX">×</button><button class="nav prev" id="pvP">‹</button><img id="pvImg" alt="预览图"><button class="nav next" id="pvN">›</button></div>',
+'<script>',
+'(function(){',
+'var TOKEN = "__TOKEN__";',
+'var D = {items:[], bundles:[]}, SEL = {}, FILTER = "all", Q = "";',
+'var $ = function(id){ return document.getElementById(id); };',
+'function esc(s){ s = String(s==null?"":s); return s.split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;").split(String.fromCharCode(34)).join("&quot;").split(String.fromCharCode(39)).join("&#39;"); }',
+'function fmt(n){ n = Math.round(Number(n||0)*100)/100; return (n%1===0)? String(n) : n.toFixed(2); }',
+'function priceOf(it){ return (it.promo_price!=null && it.promo_price!=="") ? Number(it.promo_price) : Number(it.price||0); }',
+'function bOf(id){ var r=(D.bundles||[]).filter(function(b){ return String(b.id)===String(id); }); return r[0]||null; }',
+'function bundleMap(){ var m={}; (D.items||[]).forEach(function(it){ if(it.in_bundle && it.bundle_id){ (m[it.bundle_id]=m[it.bundle_id]||[]).push(it); } }); return m; }',
+'function card(it){',
+'  var bun = "";',
+'  if(it.in_bundle && it.bundle_id){ var bb=bOf(it.bundle_id); bun = "<span class=\\"tag bundle\\">" + esc(bb?bb.name:"打包") + "</span>"; }',
+'  else if(!it.is_free){ bun = "<span class=\\"tag nobun\\">不参与打包</span>"; }',
+'  var promoT = "";',
+'  if(!it.is_free){',
+'    if(it.promo_price!=null && it.promo_price!==""){ promoT = "¥" + fmt(it.promo_price) + "<del>¥" + fmt(it.price) + "</del>"; }',
+'    else promoT = "¥" + fmt(it.price);',
+'  }',
+'  var cover = it.cover_url ? "<img class=\\"cover\\" src=\\"" + esc(it.cover_url) + "\\" alt=\\"\\" loading=\\"lazy\\">" : "<div class=\\"cover none\\">暂无封面</div>";',
+'  var pvBtn = (it.previews && it.previews.length) ? "<button class=\\"pvbtn\\" data-pv=\\"" + it.id + "\\">预览图 " + it.previews.length + "</button>" : "";',
+'  return "<div class=\\"card\\">" +',
+'    "<input type=\\"checkbox\\" class=\\"ck\\" data-id=\\"" + it.id + "\\"" + (SEL[it.id]?" checked":"") + " style=\\"margin-top:16px\\">" +',
+'    cover +',
+'    "<div class=\\"body\\">" +',
+'      "<div class=\\"ttl\\">" + esc(it.title) + " " + (it.is_free?"<span class=\\"tag free\\">免费</span>":"") + bun + "</div>" +',
+'      "<div class=\\"meta\\">" + (it.author?esc(it.author):"待补充") + " · " + (it.ctype?esc(it.ctype):"待补充") + " · " + (it.ver?esc(it.ver):"待补充") + "</div>" +',
+'      (it.note ? "<div class=\\"note\\">" + esc(it.note) + "</div>" : "") +',
+'      "<div class=\\"row\\" style=\\"margin-top:4px\\"><span class=\\"price\\">" + (it.is_free?"免费":promoT) + "</span>" + pvBtn + "</div>" +',
+'    "</div></div>";',
+'}',
+'function listBy(f){',
+'  var q = Q.trim().toLowerCase();',
+'  return (D.items||[]).filter(function(it){',
+'    if(!it.active && it.active!==undefined) return false;',
+'    if(f==="free" && !it.is_free) return false;',
+'    if(f==="paid" && it.is_free) return false;',
+'    if(f==="bundle" && !(it.in_bundle && it.bundle_id)) return false;',
+'    if(f==="new" && !(it.promo_price!=null && it.promo_price!=="")) return false;',
+'    if(q){ var hay=(it.title+" "+(it.author||"")+" "+(it.ctype||"")+" "+(it.note||"")).toLowerCase(); if(hay.indexOf(q)<0) return false; }',
+'    return true;',
+'  });',
+'}',
+'function bundleBlocks(){',
+'  var m = bundleMap(), html = "";',
+'  (D.bundles||[]).filter(function(b){ return b.active; }).forEach(function(b){',
+'    var arr = m[b.id]||[]; if(!arr.length) return;',
+'    var sum = arr.reduce(function(a,it){ return a+(it.is_free?0:priceOf(it)); },0);',
+'    var save = Math.max(0, sum - Number(b.price||0));',
+'    html += "<div class=\\"bundlebox\\"><b>" + esc(b.name) + "</b>（共 " + arr.length + " 本）<br>包含：" + arr.map(function(x){ return esc(x.title); }).join("、") +',
+'      "<br>单买合计：¥" + fmt(sum) + "　打包价：<b style=\\"color:#c0392b\\">¥" + fmt(b.price) + "</b>　可省：¥" + fmt(save) +',
+'      "<div class=\\"hint\\">组内 " + arr.length + " 本全部勾选才按打包价；未集齐按单本价累加</div></div>";',
+'  });',
+'  return html;',
+'}',
+'function render(){',
+'  var main = $("main"), html = "";',
+'  if(FILTER==="all"){',
+'    var free = listBy("all").filter(function(it){ return it.is_free; });',
+'    var paid = listBy("all").filter(function(it){ return !it.is_free; });',
+'    html += "<h3 class=\\"sec free\\">一、免费书</h3>" + (free.length?free.map(card).join(""):"<div class=\\"empty\\">暂无免费书</div>");',
+'    html += "<h3 class=\\"sec paid\\">二、付费书</h3>" + (paid.length?paid.map(card).join(""):"<div class=\\"empty\\">暂无符合条件的书</div>");',
+'    var bb = bundleBlocks();',
+'    if(bb) html += "<h3 class=\\"sec bun\\">三、打包活动</h3>" + bb;',
+'  } else {',
+'    var all = listBy(FILTER);',
+'    var tt = FILTER==="free"?"免费书":(FILTER==="paid"?"付费书":(FILTER==="bundle"?"打包书":"上新书"));',
+'    html = "<h3 class=\\"sec " + (FILTER==="free"?"free":"paid") + "\\">" + tt + "</h3>" + (all.length?all.map(card).join(""):"<div class=\\"empty\\">暂无符合条件的书</div>");',
+'    if(FILTER==="bundle"){ var bb2 = bundleBlocks(); if(bb2) html += "<h3 class=\\"sec bun\\">打包活动</h3>" + bb2; }',
+'  }',
+'  main.innerHTML = html || "<div class=\\"empty\\">还没有上架的书</div>";',
+'  renderCalc();',
+'}',
+'function calc(){',
+'  var m = bundleMap();',
+'  var sel = (D.items||[]).filter(function(it){ return SEL[it.id]; });',
+'  var single = sel.reduce(function(a,it){ return a+(it.is_free?0:priceOf(it)); },0);',
+'  var total = single, bstat = [];',
+'  (D.bundles||[]).filter(function(b){ return b.active; }).forEach(function(b){',
+'    var arr = m[b.id]||[]; if(!arr.length) return;',
+'    var chosen = arr.filter(function(it){ return SEL[it.id]; });',
+'    var done = arr.length>0 && chosen.length===arr.length;',
+'    if(done){ total = total - arr.reduce(function(a,it){ return a+(it.is_free?0:priceOf(it)); },0) + Number(b.price||0); }',
+'    bstat.push({name:b.name, got:chosen.length, all:arr.length, done:done, left: done?0:arr.length-chosen.length, price:Number(b.price||0)});',
+'  });',
+'  var save = Math.max(0, single-total);',
+'  return {sel:sel, n:sel.length, single:single, total:total, save:save, bstat:bstat};',
+'}',
+'function renderCalc(){',
+'  var c = calc(), box = $("calc"); if(!box) return;',
+'  if(!c.n){ box.innerHTML = "<div class=\\"calc\\"><div class=\\"l\\"><span>价格自动计算区</span><span>尚未勾选</span></div></div>"; $("bN").textContent="0"; $("bT").textContent="¥0"; return; }',
+'  var bs = c.bstat.map(function(x){ return "<div class=\\"l\\"><span>打包组《" + esc(x.name) + "》</span><span>" + (x.done?"已集齐，按打包价 ¥"+fmt(x.price):("已选 "+x.got+"/"+x.all+"，还差 "+x.left+" 本")) + "</span></div>"; }).join("");',
+'  box.innerHTML = "<div class=\\"calc\\">" +',
+'    "<div class=\\"l\\"><span>已选 " + c.n + " 本：" + esc(c.sel.map(function(x){return x.title;}).join("、")) + "</span></div>" + bs +',
+'    "<div class=\\"l\\"><span>单买合计</span><span>¥" + fmt(c.single) + "</span></div>" +',
+'    "<div class=\\"l\\"><span>打包优惠</span><span>" + (c.save>0?("-¥"+fmt(c.save)):"¥0") + "</span></div>" +',
+'    "<div class=\\"total\\"><span>应付总额</span><span>¥" + fmt(c.total) + "</span></div>" +',
+'    "<div class=\\"l\\"><span>已省</span><span>¥" + fmt(c.save) + "</span></div>" +',
+'  "</div>";',
+'  $("bN").textContent = c.n; $("bT").textContent = "¥" + fmt(c.total);',
+'}',
+'function textList(){',
+'  var c = calc(), out = [];',
+'  c.sel.forEach(function(it){ out.push(String(it.title||"") + "  " + (it.is_free ? "免费" : ("¥"+fmt(priceOf(it))))); });',
+'  out.push("已选 " + c.n + " 本，合计：¥" + fmt(c.total) + (c.save>0 ? ("（已省 ¥"+fmt(c.save)+"）") : ""));',
+'  return out.join(String.fromCharCode(10));',
+'}',
+'var PV = {list:[], i:0};',
+'function openPv(list, i){ PV={list:list, i:i|0}; $("pvImg").src=list[PV.i]; $("pv").classList.remove("hide"); }',
+'function closePv(){ $("pv").classList.add("hide"); }',
+'function pvStep(d){ if(!PV.list.length) return; PV.i=(PV.i+d+PV.list.length)%PV.list.length; $("pvImg").src=PV.list[PV.i]; }',
+'function toast(m){ var d=document.createElement("div"); d.textContent=m; d.style.cssText="position:fixed;left:50%;top:40%;transform:translateX(-50%);background:rgba(0,0,0,.8);color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;z-index:99"; document.body.appendChild(d); setTimeout(function(){ d.remove(); }, 1800); }',
+'function fallbackCopy(txt){ var ta=document.createElement("textarea"); ta.value=txt; ta.style.position="fixed"; ta.style.opacity="0"; document.body.appendChild(ta); ta.select(); try{ document.execCommand("copy"); toast("已复制选书清单"); }catch(e){ toast("复制失败，请手动长按选择"); } document.body.removeChild(ta); }',
+'function fetchData(){',
+'  fetch("/api/catalog/"+encodeURIComponent(TOKEN), {cache:"no-store"}).then(function(r){ return r.json().then(function(d){ return {s:r.status, d:d}; }); }).then(function(res){',
+'    if(!res.d || !res.d.ok){ $("main").innerHTML = "<div class=\\"empty\\">书单链接已失效</div>"; return; }',
+'    D = res.d; $("cnt").textContent = D.items.length; render();',
+'  }).catch(function(){ $("main").innerHTML = "<div class=\\"empty\\">加载失败，请稍后重试</div>"; });',
+'}',
+'$("chips").innerHTML = [["all","全部"],["free","免费"],["paid","付费"],["bundle","打包"],["new","上新"]].map(function(x,i){ return "<button data-f=\\""+x[0]+"\\""+(i===0?" class=\\"on\\"":"")+">"+x[1]+"</button>"; }).join("");',
+'$("chips").addEventListener("click", function(e){ var b=e.target.closest?e.target.closest("button"):null; if(!b) return; FILTER=b.getAttribute("data-f"); Array.prototype.forEach.call(this.querySelectorAll("button"), function(x){ x.classList.toggle("on", x===b); }); render(); });',
+'$("main").addEventListener("change", function(e){ var t=e.target; if(t && t.classList && t.classList.contains("ck")){ var id=t.getAttribute("data-id"); if(t.checked) SEL[id]=1; else delete SEL[id]; renderCalc(); } });',
+'$("main").addEventListener("click", function(e){ var t=e.target; if(t && t.hasAttribute && t.hasAttribute("data-pv")){ var it=(D.items||[]).filter(function(x){ return String(x.id)===t.getAttribute("data-pv"); })[0]; if(it && it.previews && it.previews.length) openPv(it.previews, 0); } });',
+'$("main").addEventListener("error", function(e){ var t=e.target; if(t && t.classList && t.classList.contains("cover")){ t.outerHTML = "<div class=\\"cover none\\">暂无封面</div>"; } }, true);',
+'$("q").addEventListener("input", function(){ Q=this.value; render(); });',
+'$("copyBtn").addEventListener("click", function(){ if(calc().n===0){ toast("还没有勾选书籍"); return; } var txt=textList(); if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(txt).then(function(){ toast("已复制选书清单"); }, function(){ fallbackCopy(txt); }); } else fallbackCopy(txt); });',
+'$("pvX").addEventListener("click", closePv);',
+'$("pvP").addEventListener("click", function(){ pvStep(-1); });',
+'$("pvN").addEventListener("click", function(){ pvStep(1); });',
+'$("pv").addEventListener("click", function(e){ if(e.target===this) closePv(); });',
+'fetchData();',
+'})();',
+'<\/script></body></html>'
+].join("\n");
+function catalogPublicHtml(token) {
+  return CAT_PAGE_TPL.replace(/__TOKEN__/g, String(token || "").replace(/[^a-f0-9]/gi, ""));
+}
+
+const CAT_BAD_LINK_HTML = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+  + '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow">'
+  + '<title>书单链接已失效</title><style>body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;'
+  + 'background:#f4f2ec;color:#333;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center}'
+  + '.b{padding:32px 20px}h1{font-size:20px;margin:0 0 10px}p{color:#777;font-size:14px;margin:0}</style></head>'
+  + '<body><div class="b"><h1>书单链接已失效</h1><p>请向发放人索取最新链接</p></div></body></html>';
+
 let _netdiskReady = false;
 async function ensureNetdisk(env) {
   if (_netdiskReady) return;
@@ -1718,6 +2018,7 @@ const ADMIN_HTML = `<!doctype html>
         <a data-tab="codes">发码中心</a>
         <a data-tab="share">分享链接管理</a>
         <a data-tab="books">书籍管理</a>
+        <a data-tab="catalog">书单管理</a>
         <a data-tab="contacts">联系人</a>
         <a data-tab="mail">邮件管理</a>
         <a data-tab="password">管理口令</a>
@@ -1977,6 +2278,82 @@ const ADMIN_HTML = `<!doctype html>
         <button class="btn sm ghost" id="doBlPurge">清理已拉黑者的成品（释放空间）</button>
       </div>
       <div id="blList" style="margin-top:10px"></div>
+    </div>
+  </div>
+
+  <!-- 2026-12-19：书单管理（公开书单 /books/<token> 的后台配置） -->
+  <div id="tab-catalog" class="hide">
+    <div class="card">
+      <h2>书单分享链接 <span class="sub">发给读者的动态链接</span></h2>
+      <div class="sub">读者打开看公开书单（只读、价格试算，不提供购买）；停用/重置/删除后旧链接立即失效，无 token 不展示内容。</div>
+      <div class="row" style="margin-top:8px">
+        <input id="catLinkNote" placeholder="备注（给哪个群 / 哪次活动用）" style="flex:1">
+        <input id="catLinkExp" type="date" title="有效期（可选，留空=长期）">
+        <button class="btn sm" id="catLinkNew">生成新书单链接</button>
+      </div>
+      <div id="catLinks" style="margin-top:8px"><div class="sub">加载中…</div></div>
+    </div>
+
+    <div class="card">
+      <h2>书单条目（<span id="catCount">0</span>）</h2>
+      <div class="row" style="margin-top:8px">
+        <select id="catBookPick" multiple size="4" style="flex:1;min-height:76px"></select>
+        <button class="btn sm" id="catFromBooks">从书库添加所选</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn sm ghost" id="catNewItem">+ 新建纯书单条目（不关联书）</button>
+        <button class="btn sm ghost" id="catView">查看公开书单</button>
+      </div>
+      <div class="row" style="margin-top:8px" id="catBatchBar">
+        <label class="chk" style="flex:0 0 auto"><input type="checkbox" id="catAll"> 全选</label>
+        <span class="sub" id="catSelN">已选 0 条</span>
+        <button class="btn sm ghost" id="catBatchOn">批量上架</button>
+        <button class="btn sm ghost" id="catBatchOff">批量下架</button>
+        <button class="btn sm ghost" id="catBatchDel" style="color:var(--bad)">批量删除</button>
+      </div>
+      <div id="catList" style="margin-top:8px"><div class="empty">加载中…</div></div>
+    </div>
+
+    <div class="card">
+      <h2>打包组</h2>
+      <div class="sub">组内书全部勾选才按打包价；组内书在条目编辑里选「参与打包 + 打包组」（一本书只归一个组）。</div>
+      <div class="row" style="margin-top:8px">
+        <input id="bnName" placeholder="打包组名（如：古言精选包）">
+        <input id="bnPrice" type="number" step="0.01" min="0" placeholder="打包价" style="width:96px">
+        <button class="btn sm" id="bnAdd">新建打包组</button>
+      </div>
+      <div id="bnList" style="margin-top:8px"></div>
+    </div>
+  </div>
+
+  <!-- 书单条目编辑弹层 -->
+  <div id="catEditWrap" class="hide" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.45);z-index:60;display:flex;align-items:center;justify-content:center;padding:12px">
+    <div class="card" style="max-width:480px;width:100%;max-height:88vh;overflow:auto;margin:0">
+      <h2 id="catEditTitle">编辑书单条目</h2>
+      <input type="hidden" id="ceId">
+      <label class="flab">书名</label><input id="ceTitle" placeholder="展示书名">
+      <label class="flab">作者</label><input id="ceAuthor" placeholder="留空显示「待补充」">
+      <label class="flab">类型</label>
+      <select id="ceType"><option value="">待补充</option><option value="bg">bg</option><option value="bl">bl</option><option value="无cp">无cp</option></select>
+      <label class="flab">当前版本</label><input id="ceVer" placeholder="如：精版 / 完结版">
+      <div class="row" style="margin-top:6px">
+        <label class="chk" style="flex:0 0 auto"><input type="checkbox" id="ceFree"> 免费</label>
+        <span class="sub">单本价</span><input id="cePrice" type="number" step="0.01" min="0" style="width:96px">
+      </div>
+      <label class="flab">上新价 / 活动价（可选，有则展示）</label><input id="cePromo" type="number" step="0.01" min="0" placeholder="留空 = 无">
+      <div class="row" style="margin-top:6px">
+        <label class="chk" style="flex:0 0 auto"><input type="checkbox" id="ceBundle"> 参与打包</label>
+        <select id="ceBundleId" style="flex:1"></select>
+      </div>
+      <label class="flab">备注</label><input id="ceNote" placeholder="如：上新 / 仅单购 / 参与打包">
+      <label class="flab">封面图 URL</label><input id="ceCover" placeholder="留空 = 暂无封面">
+      <label class="flab">预览图 URL（每行一个，可多张）</label><textarea id="cePv" rows="3"></textarea>
+      <label class="chk" style="margin-top:6px"><input type="checkbox" id="ceActive"> 上架展示</label>
+      <div class="row" style="margin-top:10px">
+        <button class="btn sm" id="ceSave">保存</button>
+        <button class="btn sm ghost" id="ceCancel">取消</button>
+        <span class="sub" id="ceErr"></span>
+      </div>
     </div>
   </div>
 
@@ -2605,6 +2982,7 @@ var PANES = {
   share:    ["share"],
   mail:     ["mail"],
   books:    ["books"],        // 母本/成品/溯源 是它的内部分页，不再各占一个导航项
+  catalog:  ["catalog"],      // 2026-12-19 公开书单（书单管理）
   contacts: ["contacts"],
   password: ["pw"],
   system:   ["system"]
@@ -2615,6 +2993,7 @@ var TITLES = {
   share:    ["分享链接管理", "只管理已生成的链接（生成入口在发码中心 ④）"],
   mail:     ["邮件管理", "通道状态、领取码策略、测试收件邮箱"],
   books:    ["书籍管理", "母本 / 成品 / 溯源 三页合一"],
+  catalog:  ["书单管理", "配置公开书单（/books/<token>）、打包组、书单分享链接"],
   contacts: ["联系人", "分组、黑名单"],
   password: ["管理口令", "修改登录口令"],
   system:   ["系统信息", "存储配额、依赖体检、域名与版本"]
@@ -2669,6 +3048,7 @@ function switchTab(which){
 }
 /* 页面 → 首屏加载。集中一处，避免"加了 tab 忘了接数据"。 */
 var PANE_BOOT = {
+  catalog: function(){ catLoad(); },
   dash: function(){ loadStats(); },
   codes: function(){
     if (UI_CODES_V2) {
@@ -5819,6 +6199,281 @@ function fillGaps(d) {
   });
 }
 
+/* ---------- 2026-12-19：书单管理（管理端） ---------- */
+var CAT = { items: [], bundles: [], links: [], books: [] };
+
+function catLoad() {
+  api("/api/admin/catalog").then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "书单加载失败", "err"); return; }
+    CAT.items = d.items || []; CAT.bundles = d.bundles || [];
+    CAT.links = d.links || []; CAT.books = d.books || [];
+    catRenderAll();
+  }, function () { if ($("catList")) $("catList").innerHTML = '<div class="empty">加载失败，点刷新重试</div>'; });
+}
+function catSelIds() {
+  return Array.prototype.map.call(document.querySelectorAll("#catList .catck:checked"),
+    function (c) { return Number(c.getAttribute("data-id")); });
+}
+function catSelCount() {
+  var n = catSelIds().length;
+  if ($("catSelN")) $("catSelN").textContent = "已选 " + n + " 条";
+}
+function catRenderAll() { catRenderLinks(); catRenderItems(); catRenderBundles(); catBooksFill(); }
+function catBooksFill() {
+  var el = $("catBookPick"); if (!el) return;
+  var used = {}; CAT.items.forEach(function (it) { if (it.book_id) used[Number(it.book_id)] = 1; });
+  el.innerHTML = CAT.books.map(function (b) {
+    return '<option value="' + b.id + '"' + (used[b.id] ? " disabled" : "") + '>' +
+      esc(b.title) + (used[b.id] ? "（已在书单）" : "") + '</option>';
+  }).join("") || '<option disabled>还没有书</option>';
+}
+function catRenderLinks() {
+  var box = $("catLinks"); if (!box) return;
+  if (!CAT.links.length) { box.innerHTML = '<div class="sub">还没有书单链接。填备注后点「生成新书单链接」。</div>'; return; }
+  box.innerHTML = CAT.links.map(function (l) {
+    var st = l.expired ? '<span class="tag bad">已过期</span>'
+      : (l.status === "active" ? '<span class="tag on">有效</span>' : '<span class="tag off">已停用</span>');
+    var exp = l.expires_at ? ("有效期至 " + l.expires_at + " (UTC)") : "长期有效";
+    return '<div class="cr"><div class="cr-top"><b>' + esc(l.note || "未备注") + '</b> ' + st +
+      '<span class="sub">访问 ' + l.hits + ' 次 · ' + exp + '</span></div>' +
+      '<div class="cr-bot" style="flex-wrap:wrap;gap:6px">' +
+      '<code style="font-size:11px;word-break:break-all;flex:1">' + esc(l.url) + '</code>' +
+      '<button class="mini" data-lcopy="' + esc(l.url) + '">复制链接</button>' +
+      '<button class="mini" data-ltog="' + l.id + '" data-lst="' + l.status + '">' + (l.status === "active" ? "停用" : "启用") + '</button>' +
+      '<button class="mini" data-lreset="' + l.id + '" title="重置后旧 token 立即失效">重置</button>' +
+      '<button class="mini bad" data-ldel="' + l.id + '">删除</button>' +
+      '</div></div>';
+  }).join("");
+}
+function catRenderItems() {
+  var box = $("catList"); if (!box) return;
+  $("catCount").textContent = CAT.items.length;
+  if (!CAT.items.length) { box.innerHTML = '<div class="empty">还没有书单条目：从上面书库选书添加，或新建纯条目。</div>'; return; }
+  var bn = {}; CAT.bundles.forEach(function (b) { bn[b.id] = b; });
+  box.innerHTML = CAT.items.map(function (it) {
+    var cov = it.cover_url
+      ? '<img src="' + esc(it.cover_url) + '" style="width:26px;height:36px;object-fit:cover;border-radius:3px" alt="">'
+      : '<span class="sub" style="font-size:10px;width:26px;text-align:center">无封面</span>';
+    var pr = it.is_free ? '<span class="tag free">免费</span>'
+      : ('<span class="tag">¥' + (it.promo_price != null ? it.promo_price : it.price) + '</span>');
+    var bun = (it.in_bundle && it.bundle_id && bn[it.bundle_id])
+      ? '<span class="tag on">' + esc(bn[it.bundle_id].name) + '</span>' : '<span class="tag off">不打包</span>';
+    return '<div class="cr"><div class="cr-top">' +
+      '<input type="checkbox" class="catck" data-id="' + it.id + '">' + cov +
+      '<b>' + esc(it.title) + '</b> ' + (it.active ? '<span class="tag on">上架</span>' : '<span class="tag off">下架</span>') +
+      pr + bun + '<span class="sub">' + esc([it.author || "待补充", it.ctype || "待补充", it.ver || "待补充"].join(" · ")) + '</span></div>' +
+      '<div class="cr-bot">' +
+      '<button class="mini" data-ce="' + it.id + '">编辑</button>' +
+      '<button class="mini" data-cup="' + it.id + '">上移</button>' +
+      '<button class="mini" data-cdn="' + it.id + '">下移</button>' +
+      '<button class="mini bad" data-cdel="' + it.id + '">删除</button>' +
+      '</div></div>';
+  }).join("");
+  catSelCount();
+}
+function catRenderBundles() {
+  var box = $("bnList"); if (!box) return;
+  if (!CAT.bundles.length) { box.innerHTML = '<div class="sub">还没有打包组。</div>'; return; }
+  box.innerHTML = CAT.bundles.map(function (b) {
+    var books = CAT.items.filter(function (it) { return it.bundle_id === b.id; }).map(function (it) { return it.title; });
+    return '<div class="cr"><div class="cr-top"><b>' + esc(b.name) + '</b> ' +
+      (b.active ? '<span class="tag on">启用</span>' : '<span class="tag off">停用</span>') +
+      '<span class="tag">打包价 ¥' + b.price + '</span><span class="sub">含 ' + books.length + ' 本：' +
+      esc(books.join("、") || "（还没分配书）") + '</span></div>' +
+      '<div class="cr-bot">' +
+      '<button class="mini" data-bnedit="' + b.id + '">改名/改价</button>' +
+      '<button class="mini" data-bntog="' + b.id + '">' + (b.active ? "停用" : "启用") + '</button>' +
+      '<button class="mini bad" data-bndel="' + b.id + '">删除</button>' +
+      '</div></div>';
+  }).join("");
+}
+function catFillBundleSel() {
+  var sel = $("ceBundleId"); if (!sel) return;
+  sel.innerHTML = '<option value="">（不选）</option>' + CAT.bundles.map(function (b) {
+    return '<option value="' + b.id + '">' + esc(b.name) + '（¥' + b.price + '）</option>';
+  }).join("");
+}
+function catOpenEdit(it) {
+  catFillBundleSel();
+  $("ceId").value = it ? it.id : "";
+  $("catEditTitle").textContent = it ? "编辑书单条目" : "新建书单条目";
+  $("ceTitle").value = it ? it.title : "";
+  $("ceAuthor").value = it ? (it.author || "") : "";
+  $("ceType").value = it ? (it.ctype || "") : "";
+  $("ceVer").value = it ? (it.ver || "") : "";
+  $("ceFree").checked = it ? !!it.is_free : false;
+  $("cePrice").value = it ? (it.price || 0) : "";
+  $("cePromo").value = (it && it.promo_price != null) ? it.promo_price : "";
+  $("ceBundle").checked = it ? !!it.in_bundle : false;
+  $("ceBundleId").value = (it && it.bundle_id) ? String(it.bundle_id) : "";
+  $("ceNote").value = it ? (it.note || "") : "";
+  $("ceCover").value = it ? (it.cover_url || "") : "";
+  $("cePv").value = it ? (it.previews || []).join(String.fromCharCode(10)) : "";
+  $("ceActive").checked = it ? !!it.active : true;
+  $("ceErr").textContent = "";
+  $("catEditWrap").classList.remove("hide");
+}
+if ($("catEditWrap")) $("catEditWrap").onclick = function (e) { if (e.target === this) this.classList.add("hide"); };
+if ($("ceCancel")) $("ceCancel").onclick = function () { $("catEditWrap").classList.add("hide"); };
+if ($("ceSave")) $("ceSave").onclick = function () {
+  var id = $("ceId").value;
+  var body = {
+    title: $("ceTitle").value.trim(), author: $("ceAuthor").value.trim(),
+    ctype: $("ceType").value, ver: $("ceVer").value.trim(),
+    is_free: $("ceFree").checked ? 1 : 0, price: Number($("cePrice").value || 0),
+    promo_price: $("cePromo").value === "" ? null : Number($("cePromo").value),
+    in_bundle: $("ceBundle").checked ? 1 : 0,
+    bundle_id: $("ceBundleId").value ? Number($("ceBundleId").value) : null,
+    note: $("ceNote").value.trim(), cover_url: $("ceCover").value.trim(),
+    previews: $("cePv").value, active: $("ceActive").checked ? 1 : 0
+  };
+  if (!body.title) { toast("书名不能为空", "err"); return; }
+  var rq = id ? api("/api/admin/catalog/items/" + id, { method: "PATCH", body: body })
+              : api("/api/admin/catalog/items", { method: "POST", body: body });
+  rq.then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { $("ceErr").textContent = d.error || "保存失败"; toast(d.error || "保存失败", "err"); return; }
+    $("catEditWrap").classList.add("hide");
+    toast("已保存", "ok");
+    catLoad();
+  }, function () { toast("网络异常，保存失败", "err"); });
+};
+
+if ($("catLinkNew")) $("catLinkNew").onclick = function () {
+  var note = ($("catLinkNote").value || "").trim();
+  var d = ($("catLinkExp").value || "").trim();
+  var exp = d ? (d + " 23:59:59") : null;
+  api("/api/admin/catalog/links", { method: "POST", body: { note: note, expires_at: exp } }).then(function (r) {
+    var dd = r.data || {};
+    if (!dd.ok) { toast(dd.error || "生成失败", "err"); return; }
+    toast("已生成书单链接", "ok");
+    $("catLinkNote").value = ""; $("catLinkExp").value = "";
+    catLoad();
+  }, function () { toast("网络异常", "err"); });
+};
+if ($("catFromBooks")) $("catFromBooks").onclick = function () {
+  var sel = $("catBookPick");
+  var ids = Array.prototype.filter.call(sel.options, function (o) { return o.selected; })
+    .map(function (o) { return Number(o.value); }).filter(Boolean);
+  if (!ids.length) { toast("先在上面的列表里选书", "err"); return; }
+  api("/api/admin/catalog/from-books", { method: "POST", body: { book_ids: ids } }).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "添加失败", "err"); return; }
+    toast("已添加 " + (d.added || []).length + " 本" +
+      ((d.skipped || []).length ? "，跳过 " + d.skipped.length + " 本（" + d.skipped.map(function (x) { return x.why || ""; }).join("、") + "）" : ""), "ok");
+    catLoad();
+  }, function () { toast("网络异常", "err"); });
+};
+if ($("catNewItem")) $("catNewItem").onclick = function () { catOpenEdit(null); };
+if ($("catView")) $("catView").onclick = function () {
+  var ok = (CAT.links || []).filter(function (l) { return l.status === "active" && !l.expired; })[0];
+  if (!ok) { toast("还没有有效的书单链接，先在上面生成一个", "err"); return; }
+  window.open(ok.url, "_blank");
+};
+if ($("catBatchOn")) $("catBatchOn").onclick = function () {
+  var ids = catSelIds(); if (!ids.length) { toast("先勾选条目", "err"); return; }
+  api("/api/admin/catalog/items/batch", { method: "POST", body: { ids: ids, op: "on" } }).then(function (r) {
+    if ((r.data || {}).ok) { toast("已上架 " + ids.length + " 条", "ok"); catLoad(); } else toast("失败", "err");
+  });
+};
+if ($("catBatchOff")) $("catBatchOff").onclick = function () {
+  var ids = catSelIds(); if (!ids.length) { toast("先勾选条目", "err"); return; }
+  api("/api/admin/catalog/items/batch", { method: "POST", body: { ids: ids, op: "off" } }).then(function (r) {
+    if ((r.data || {}).ok) { toast("已下架 " + ids.length + " 条", "ok"); catLoad(); } else toast("失败", "err");
+  });
+};
+if ($("catBatchDel")) $("catBatchDel").onclick = function () {
+  var ids = catSelIds(); if (!ids.length) { toast("先勾选条目", "err"); return; }
+  if (!confirm("删除选中的 " + ids.length + " 条书单条目？（不影响书库/已发内容）")) return;
+  api("/api/admin/catalog/items/batch", { method: "POST", body: { ids: ids, op: "del" } }).then(function (r) {
+    if ((r.data || {}).ok) { toast("已删除 " + ids.length + " 条", "ok"); catLoad(); } else toast("失败", "err");
+  });
+};
+if ($("bnAdd")) $("bnAdd").onclick = function () {
+  var name = ($("bnName").value || "").trim();
+  var price = Number($("bnPrice").value || 0);
+  if (!name) { toast("填打包组名", "err"); return; }
+  api("/api/admin/catalog/bundles", { method: "POST", body: { name: name, price: price } }).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "创建失败", "err"); return; }
+    toast("已新建打包组", "ok");
+    $("bnName").value = ""; $("bnPrice").value = "";
+    catLoad();
+  });
+};
+if ($("catList")) $("catList").onchange = function (e) {
+  if (e.target && e.target.classList && e.target.classList.contains("catck")) catSelCount();
+};
+if ($("tab-catalog")) $("tab-catalog").onclick = function (e) {
+  var t = e.target; if (!t || !t.getAttribute) return;
+  var A = function (n) { return t.getAttribute(n); };
+  if (t.hasAttribute("data-lcopy")) { copyText(A("data-lcopy"), t); return; }
+  if (t.hasAttribute("data-ltog")) {
+    var st = A("data-lst") === "active" ? "disabled" : "active";
+    api("/api/admin/catalog/links/" + A("data-ltog"), { method: "PATCH", body: { status: st } }).then(function (r) {
+      toast((r.data || {}).ok ? (st === "active" ? "已启用" : "已停用") : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
+    });
+    return;
+  }
+  if (t.hasAttribute("data-lreset")) {
+    if (!confirm("重置后旧链接立即失效，确定？")) return;
+    api("/api/admin/catalog/links/" + A("data-lreset") + "/reset", { method: "POST" }).then(function (r) {
+      toast((r.data || {}).ok ? "已重置（旧链接已失效）" : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
+    });
+    return;
+  }
+  if (t.hasAttribute("data-ldel")) {
+    if (!confirm("删除这条书单链接？（旧链接立即失效）")) return;
+    api("/api/admin/catalog/links/" + A("data-ldel"), { method: "DELETE" }).then(function (r) {
+      toast((r.data || {}).ok ? "已删除" : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
+    });
+    return;
+  }
+  if (t.hasAttribute("data-ce")) {
+    var it = CAT.items.filter(function (x) { return String(x.id) === A("data-ce"); })[0];
+    if (it) catOpenEdit(it); return;
+  }
+  if (t.hasAttribute("data-cdel")) {
+    if (!confirm("删除这条书单条目？")) return;
+    api("/api/admin/catalog/items/" + A("data-cdel"), { method: "DELETE" }).then(function (r) {
+      toast((r.data || {}).ok ? "已删除" : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
+    });
+    return;
+  }
+  if (t.hasAttribute("data-cup") || t.hasAttribute("data-cdn")) {
+    var id = t.hasAttribute("data-cup") ? A("data-cup") : A("data-cdn");
+    var dir = t.hasAttribute("data-cup") ? "up" : "down";
+    api("/api/admin/catalog/items/" + id + "/move", { method: "POST", body: { dir: dir } }).then(function () { catLoad(); });
+    return;
+  }
+  if (t.hasAttribute("data-bnedit")) {
+    var b = CAT.bundles.filter(function (x) { return String(x.id) === A("data-bnedit"); })[0];
+    if (!b) return;
+    var nm = prompt("打包组名", b.name); if (nm === null) return;
+    var pr = prompt("打包价", String(b.price)); if (pr === null) return;
+    api("/api/admin/catalog/bundles/" + b.id, { method: "PATCH", body: { name: nm.trim(), price: Number(pr || 0) } }).then(function (r) {
+      toast((r.data || {}).ok ? "已保存" : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
+    });
+    return;
+  }
+  if (t.hasAttribute("data-bntog")) {
+    var b2 = CAT.bundles.filter(function (x) { return String(x.id) === A("data-bntog"); })[0];
+    if (!b2) return;
+    api("/api/admin/catalog/bundles/" + b2.id, { method: "PATCH", body: { active: b2.active ? 0 : 1 } }).then(function (r) {
+      toast((r.data || {}).ok ? "已保存" : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
+    });
+    return;
+  }
+  if (t.hasAttribute("data-bndel")) {
+    if (!confirm("删除这个打包组？（组里的书变回「不参与打包」，不会删书）")) return;
+    api("/api/admin/catalog/bundles/" + A("data-bndel"), { method: "DELETE" }).then(function (r) {
+      toast((r.data || {}).ok ? "已删除" : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
+    });
+    return;
+  }
+};
+
 /* ---------- 2026-12-19：发码中心模式切换（按书发码 / 按人发书） ---------- */
 var CODE_MODE = "book";
 function codeMode(mode) {
@@ -6274,6 +6929,9 @@ function netdiskShare(qq, btn) {
           } else if (row.status === "failed") {
             clearInterval(timer); stopTick(); ndResetBtn(btn);
             toast("网盘生成失败：" + (row.error || "未知"), "err");
+          } else if (tries === 18) {   // 90 秒仍 pending：恢复按钮，让用户可再点一次重派（后端 pending>120s 会重派）
+            if (btn) { btn.disabled = false; btn.textContent = "网盘（重试）"; }
+            toast("还在生成（可能 Actions 卡住），稍等或点「网盘（重试）」重新派发", "ok");
           } else if (tries > 120) {   // 10 分钟（Actions 排队较慢时别静默放弃）
             clearInterval(timer); stopTick(); ndResetBtn(btn);
             toast("还在排队，稍后到「分享链接管理 → 网盘备用链接」查看", "ok");
@@ -8230,7 +8888,8 @@ export default {
     const h = new Headers(res.headers);
     h.set("X-Content-Type-Options", "nosniff");
     h.set("X-Frame-Options", "SAMEORIGIN");
-    h.set("Referrer-Policy", "same-origin");
+    /* 公开书单页要求 no-referrer；已有（页面自己设的）就别覆盖 */
+    if (!h.has("Referrer-Policy")) h.set("Referrer-Policy", "same-origin");
     h.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
     // 内联 script/style 是这套页面的写法，不能禁 inline；只限制外连与框架
     if (!h.has("Content-Security-Policy")) {
@@ -9772,6 +10431,15 @@ export default {
                        share_pwd: cur.share_pwd, expires_at: cur.expires_at, reused: true }, 200, origin);
           }
           if (cur && cur.status === "pending") {
+            /* 2026-12-19：Actions 若卡住被 timeout 取消，记录会永远 pending。
+             * 超过 120 秒再点【网盘】→ 复用同一条记录重新派发（状态锁保证旧 run 的回调不会覆盖新结果）。 */
+            const ts = String(cur.updated_at || cur.created_at || "").replace(" ", "T") + "Z";
+            const age = Date.now() - new Date(ts).getTime();
+            if (Number.isFinite(age) && age > 120 * 1000) {
+              await sql(env, "UPDATE netdisk_shares SET updated_at=datetime('now'), error=NULL WHERE id=?", [cur.id]);
+              const cb = await makeToken(env, "netdisk", cur.id, 1800);
+              await dispatchNetdisk(env, cur.id, cb, "upload");
+            }
             return j({ ok: true, id: cur.id, status: "pending" }, 200, origin);
           }
           /* 找这个人这本书的成品（当前版优先、最新一条） */
@@ -9910,6 +10578,239 @@ export default {
         }
 
         /* ---------- 分组 ---------- */
+        /* ---------- 2026-12-19：书单管理（管理端接口） ---------- */
+        if (p === "/api/admin/catalog" && req.method === "GET") {
+          await ensureCatalog(env);
+          const items = rowsToObjs(await sql(env,
+            "SELECT * FROM catalog_items WHERE admin_id=? ORDER BY sort, id", [adminId])).map(catOut);
+          const bundles = rowsToObjs(await sql(env,
+            "SELECT * FROM bundle_groups WHERE admin_id=? ORDER BY sort, id", [adminId])).map(catBundleOut);
+          const links = rowsToObjs(await sql(env,
+            "SELECT * FROM catalog_links WHERE admin_id=? ORDER BY created_at DESC, id DESC", [adminId]))
+            .map((l) => catLinkOut(l, env.PUBLIC_BASE));
+          const books = rowsToObjs(await sql(env,
+            "SELECT id, title FROM books WHERE admin_id=? ORDER BY id", [adminId]))
+            .map((b) => ({ id: Number(b.id), title: String(b.title || "") }));
+          return j({ ok: true, items, bundles, links, books }, 200, origin);
+        }
+
+        if (p === "/api/admin/catalog/items" && req.method === "POST") {
+          await ensureCatalog(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const bid = b.book_id ? Number(b.book_id) : null;
+          let title = String(b.title || "").trim();
+          if (bid) {
+            const bk = rowsToObjs(await sql(env,
+              "SELECT id, title FROM books WHERE id=? AND admin_id=?", [bid, adminId]))[0];
+            if (!bk) return j({ ok: false, error: "关联的书不存在" }, 404, origin);
+            if (!title) title = String(bk.title || "");
+            const ex = rowsToObjs(await sql(env,
+              "SELECT id FROM catalog_items WHERE admin_id=? AND book_id=?", [adminId, bid]))[0];
+            if (ex) return j({ ok: false, code: "DUP", error: "这本书已经在书单里了（同一本书只能有一条）" }, 409, origin);
+          }
+          if (!title) return j({ ok: false, error: "书名不能为空" }, 400, origin);
+          const f = catApply({ title, author: "", ctype: "", ver: "", is_free: 0, price: 0,
+            promo_price: null, in_bundle: 0, bundle_id: null, note: "", cover_url: "", previews: [],
+            active: 1 }, b);
+          const mx = rowsToObjs(await sql(env,
+            "SELECT COALESCE(MAX(sort),0) AS m FROM catalog_items WHERE admin_id=?", [adminId]))[0];
+          await sql(env,
+            `INSERT INTO catalog_items(admin_id,book_id,title,author,ctype,ver,is_free,price,promo_price,
+               in_bundle,bundle_id,note,cover_url,previews,active,sort,created_at,updated_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now'))`,
+            [adminId, bid, f.title, f.author, f.ctype, f.ver, f.is_free, f.price, f.promo_price,
+             f.in_bundle, f.bundle_id, f.note, f.cover_url, JSON.stringify(f.previews), f.active,
+             Number(mx.m || 0) + 1]);
+          const row = rowsToObjs(await sql(env,
+            "SELECT * FROM catalog_items WHERE admin_id=? ORDER BY id DESC LIMIT 1", [adminId]))[0];
+          return j({ ok: true, item: catOut(row) }, 200, origin);
+        }
+
+        /* 从现有 books 多选加入书单（已在的跳过并返回） */
+        if (p === "/api/admin/catalog/from-books" && req.method === "POST") {
+          await ensureCatalog(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const ids = [...new Set((Array.isArray(b.book_ids) ? b.book_ids : []).map(Number).filter(Boolean))];
+          if (!ids.length) return j({ ok: false, error: "先选书" }, 400, origin);
+          const added = [], skipped = [];
+          let sort = Number(rowsToObjs(await sql(env,
+            "SELECT COALESCE(MAX(sort),0) AS m FROM catalog_items WHERE admin_id=?", [adminId]))[0].m || 0);
+          for (const id of ids) {
+            const bk = rowsToObjs(await sql(env,
+              "SELECT id, title FROM books WHERE id=? AND admin_id=?", [id, adminId]))[0];
+            if (!bk) { skipped.push({ id, why: "书不存在" }); continue; }
+            const ex = rowsToObjs(await sql(env,
+              "SELECT id FROM catalog_items WHERE admin_id=? AND book_id=?", [adminId, id]))[0];
+            if (ex) { skipped.push({ id, title: bk.title, why: "已在书单" }); continue; }
+            sort += 1;
+            await sql(env,
+              `INSERT INTO catalog_items(admin_id,book_id,title,author,ctype,ver,is_free,price,promo_price,
+                 in_bundle,bundle_id,note,cover_url,previews,active,sort,created_at,updated_at)
+               VALUES(?,?,?,'','','',0,0,NULL,0,NULL,'','','[]',0,?,datetime('now'),datetime('now'))`,
+              [adminId, id, String(bk.title || ""), sort]);
+            added.push({ id, title: bk.title });
+          }
+          return j({ ok: true, added, skipped }, 200, origin);
+        }
+
+        if (p === "/api/admin/catalog/items/batch" && req.method === "POST") {
+          await ensureCatalog(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const ids = (Array.isArray(b.ids) ? b.ids : []).map(Number).filter(Boolean);
+          if (!ids.length) return j({ ok: false, error: "先勾选条目" }, 400, origin);
+          const op = String(b.op || "");
+          const ph = ids.map(() => "?").join(",");
+          if (op === "on" || op === "off") {
+            await sql(env, `UPDATE catalog_items SET active=?, updated_at=datetime('now') WHERE admin_id=? AND id IN (${ph})`,
+              [op === "on" ? 1 : 0, adminId, ...ids]);
+          } else if (op === "del") {
+            await sql(env, `DELETE FROM catalog_items WHERE admin_id=? AND id IN (${ph})`, [adminId, ...ids]);
+          } else return j({ ok: false, error: "未知操作" }, 400, origin);
+          return j({ ok: true, n: ids.length }, 200, origin);
+        }
+
+        if (p.startsWith("/api/admin/catalog/items/") && p.endsWith("/move") && req.method === "POST") {
+          await ensureCatalog(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const id = Number(p.split("/")[5] || 0);
+          const dir = String(b.dir || "");
+          const all = rowsToObjs(await sql(env,
+            "SELECT id FROM catalog_items WHERE admin_id=? ORDER BY sort, id", [adminId])).map((r) => Number(r.id));
+          const i = all.indexOf(id);
+          const jx = dir === "up" ? i - 1 : i + 1;
+          if (i < 0 || jx < 0 || jx >= all.length) return j({ ok: true, moved: false }, 200, origin);
+          [all[i], all[jx]] = [all[jx], all[i]];
+          await sqlMany(env, all.map((x, k) => ({
+            q: "UPDATE catalog_items SET sort=? WHERE id=? AND admin_id=?", args: [k + 1, x, adminId] })));
+          return j({ ok: true, moved: true }, 200, origin);
+        }
+
+        if (p.startsWith("/api/admin/catalog/items/") && req.method === "PATCH") {
+          await ensureCatalog(env);
+          const id = Number(p.split("/")[5] || 0);
+          const row = rowsToObjs(await sql(env,
+            "SELECT * FROM catalog_items WHERE id=? AND admin_id=?", [id, adminId]))[0];
+          if (!row) return j({ ok: false, error: "条目不存在" }, 404, origin);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const f = catApply(catOut(row), b);
+          await catSaveItem(env, adminId, id, f);
+          const out = rowsToObjs(await sql(env, "SELECT * FROM catalog_items WHERE id=?", [id]))[0];
+          return j({ ok: true, item: catOut(out) }, 200, origin);
+        }
+
+        if (p.startsWith("/api/admin/catalog/items/") && req.method === "DELETE") {
+          await ensureCatalog(env);
+          const id = Number(p.split("/")[5] || 0);
+          await sql(env, "DELETE FROM catalog_items WHERE id=? AND admin_id=?", [id, adminId]);
+          return j({ ok: true }, 200, origin);
+        }
+
+        if (p === "/api/admin/catalog/bundles" && req.method === "POST") {
+          await ensureCatalog(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const name = String(b.name || "").trim().slice(0, 40);
+          if (!name) return j({ ok: false, error: "组名不能为空" }, 400, origin);
+          const price = Math.max(0, Number(b.price) || 0);
+          const mx = rowsToObjs(await sql(env,
+            "SELECT COALESCE(MAX(sort),0) AS m FROM bundle_groups WHERE admin_id=?", [adminId]))[0];
+          await sql(env,
+            `INSERT INTO bundle_groups(admin_id,name,price,active,sort,created_at,updated_at)
+             VALUES(?,?,?,1,?,datetime('now'),datetime('now'))`,
+            [adminId, name, price, Number(mx.m || 0) + 1]);
+          const row = rowsToObjs(await sql(env,
+            "SELECT * FROM bundle_groups WHERE admin_id=? ORDER BY id DESC LIMIT 1", [adminId]))[0];
+          return j({ ok: true, bundle: catBundleOut(row) }, 200, origin);
+        }
+
+        if (p.startsWith("/api/admin/catalog/bundles/") && req.method === "PATCH") {
+          await ensureCatalog(env);
+          const id = Number(p.split("/")[5] || 0);
+          const row = rowsToObjs(await sql(env,
+            "SELECT * FROM bundle_groups WHERE id=? AND admin_id=?", [id, adminId]))[0];
+          if (!row) return j({ ok: false, error: "打包组不存在" }, 404, origin);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const cur = catBundleOut(row);
+          const name = b.name !== undefined ? String(b.name).trim().slice(0, 40) : cur.name;
+          const price = b.price !== undefined ? Math.max(0, Number(b.price) || 0) : cur.price;
+          const active = b.active !== undefined ? (b.active ? 1 : 0) : (cur.active ? 1 : 0);
+          const sort = b.sort !== undefined ? Number(b.sort) || 0 : cur.sort;
+          await sql(env,
+            "UPDATE bundle_groups SET name=?, price=?, active=?, sort=?, updated_at=datetime('now') WHERE id=? AND admin_id=?",
+            [name || cur.name, price, active, sort, id, adminId]);
+          return j({ ok: true }, 200, origin);
+        }
+
+        if (p.startsWith("/api/admin/catalog/bundles/") && req.method === "DELETE") {
+          await ensureCatalog(env);
+          const id = Number(p.split("/")[5] || 0);
+          await sql(env, "DELETE FROM bundle_groups WHERE id=? AND admin_id=?", [id, adminId]);
+          await sql(env,
+            "UPDATE catalog_items SET in_bundle=0, bundle_id=NULL, updated_at=datetime('now') WHERE admin_id=? AND bundle_id=?",
+            [adminId, id]);
+          return j({ ok: true }, 200, origin);
+        }
+
+        if (p === "/api/admin/catalog/links" && req.method === "POST") {
+          await ensureCatalog(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const note = String(b.note || "").slice(0, 100);
+          const expires = b.expires_at ? String(b.expires_at).replace("T", " ").slice(0, 19) : null;
+          const id = catRandHex(8), token = catRandHex(32);
+          await sql(env,
+            `INSERT INTO catalog_links(id,admin_id,token,note,status,expires_at,hits,created_at,updated_at)
+             VALUES(?,?,?,?, 'active', ?, 0, datetime('now'), datetime('now'))`,
+            [id, adminId, token, note, expires]);
+          const row = rowsToObjs(await sql(env, "SELECT * FROM catalog_links WHERE id=?", [id]))[0];
+          return j({ ok: true, link: catLinkOut(row, env.PUBLIC_BASE) }, 200, origin);
+        }
+
+        if (p.startsWith("/api/admin/catalog/links/") && p.endsWith("/reset") && req.method === "POST") {
+          await ensureCatalog(env);
+          const id = p.split("/")[5] || "";
+          const row = rowsToObjs(await sql(env,
+            "SELECT id FROM catalog_links WHERE id=? AND admin_id=?", [id, adminId]))[0];
+          if (!row) return j({ ok: false, error: "链接不存在" }, 404, origin);
+          const token = catRandHex(32);
+          await sql(env, "UPDATE catalog_links SET token=?, status='active', updated_at=datetime('now') WHERE id=? AND admin_id=?",
+            [token, id, adminId]);
+          const nw = rowsToObjs(await sql(env, "SELECT * FROM catalog_links WHERE id=?", [id]))[0];
+          return j({ ok: true, link: catLinkOut(nw, env.PUBLIC_BASE) }, 200, origin);
+        }
+
+        if (p.startsWith("/api/admin/catalog/links/") && req.method === "PATCH") {
+          await ensureCatalog(env);
+          const id = p.split("/")[5] || "";
+          const row = rowsToObjs(await sql(env,
+            "SELECT * FROM catalog_links WHERE id=? AND admin_id=?", [id, adminId]))[0];
+          if (!row) return j({ ok: false, error: "链接不存在" }, 404, origin);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const status = b.status !== undefined ? (b.status === "active" ? "active" : "disabled") : row.status;
+          const note = b.note !== undefined ? String(b.note).slice(0, 100) : row.note;
+          const exp = b.expires_at !== undefined
+            ? (b.expires_at ? String(b.expires_at).replace("T", " ").slice(0, 19) : null)
+            : row.expires_at;
+          await sql(env, "UPDATE catalog_links SET status=?, note=?, expires_at=?, updated_at=datetime('now') WHERE id=? AND admin_id=?",
+            [status, note || "", exp, id, adminId]);
+          const nw = rowsToObjs(await sql(env, "SELECT * FROM catalog_links WHERE id=?", [id]))[0];
+          return j({ ok: true, link: catLinkOut(nw, env.PUBLIC_BASE) }, 200, origin);
+        }
+
+        if (p.startsWith("/api/admin/catalog/links/") && req.method === "DELETE") {
+          await ensureCatalog(env);
+          const id = p.split("/")[5] || "";
+          await sql(env, "DELETE FROM catalog_links WHERE id=? AND admin_id=?", [id, adminId]);
+          return j({ ok: true }, 200, origin);
+        }
+
         /* ---------- 2026-12-19：新成员购书批量交付（按 QQ 聚合） ---------- */
         /* 按人查书：这个 QQ 在哪些组 → 对应哪些书（组名≈书名）+ 每本书已有的有效分享链接 */
         if (p === "/api/admin/qq/books" && req.method === "GET") {
@@ -12066,6 +12967,51 @@ export default {
           headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
       }
 
+      /* ---------- 2026-12-19：公开书单（动态 token；无 token / 错 token 统一"已失效"） ---------- */
+      if (p.startsWith("/api/catalog/") && req.method === "GET") {
+        const token = decodeURIComponent(p.slice("/api/catalog/".length));
+        await ensureCatalog(env);
+        const nowS = catNow();
+        const link = token ? rowsToObjs(await sql(env,
+          "SELECT * FROM catalog_links WHERE token=?", [token]))[0] : null;
+        const dead = !link || link.status !== "active" || (link.expires_at && String(link.expires_at) <= nowS);
+        const ph = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store",
+                     "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer" };
+        if (dead) {
+          return new Response(JSON.stringify({ ok: false, code: "CATALOG_LINK_INVALID",
+            error: "书单链接已失效" }), { status: 404, headers: ph });
+        }
+        await sql(env, "UPDATE catalog_links SET hits=hits+1, updated_at=datetime('now') WHERE id=?", [link.id]);
+        const aid = Number(link.admin_id) || 1;
+        const items = rowsToObjs(await sql(env,
+          "SELECT * FROM catalog_items WHERE admin_id=? AND active=1 ORDER BY sort, id", [aid])).map((r) => {
+          const it = catOut(r);
+          return { id: it.id, title: it.title, author: it.author, ctype: it.ctype, ver: it.ver,
+                   is_free: it.is_free, price: it.price, promo_price: it.promo_price,
+                   in_bundle: it.in_bundle, bundle_id: it.bundle_id, note: it.note,
+                   cover_url: it.cover_url, previews: it.previews };
+        });
+        const bundles = rowsToObjs(await sql(env,
+          "SELECT * FROM bundle_groups WHERE admin_id=? AND active=1 ORDER BY sort, id", [aid])).map(catBundleOut);
+        return new Response(JSON.stringify({ ok: true, items, bundles }), { status: 200, headers: ph });
+      }
+      if ((p === "/books" || p.startsWith("/books/")) && req.method === "GET") {
+        const token = p.startsWith("/books/") ? decodeURIComponent(p.slice("/books/".length)) : "";
+        await ensureCatalog(env);
+        const nowS = catNow();
+        const link = token ? rowsToObjs(await sql(env,
+          "SELECT * FROM catalog_links WHERE token=?", [token]))[0] : null;
+        const dead = !link || link.status !== "active" || (link.expires_at && String(link.expires_at) <= nowS);
+        const ph = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+                     "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer",
+                     /* 封面/预览图是管理员填的外链 URL，默认 CSP 的 img-src 只允许 self 会全被挡 */
+                     "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; " +
+                       "style-src 'self' 'unsafe-inline'; img-src * data: blob:; connect-src 'self'; " +
+                       "frame-ancestors 'self'; base-uri 'self'" };
+        if (dead) return new Response(CAT_BAD_LINK_HTML, { status: 404, headers: ph });
+        return new Response(catalogPublicHtml(token), { status: 200, headers: ph });
+      }
+
       /* ---------- 网盘任务：Actions 取任务 / 回调 / 过期清理（2026-12-19） ---------- */
       if (p === "/api/netdisk/job" && req.method === "GET") {
         const id = url.searchParams.get("id") || "", tok = url.searchParams.get("t") || "";
@@ -12093,12 +13039,10 @@ export default {
             const tk = await makeToken(env, "netdiskdl", key, 1800);
             const base = String(f.filename || row.filename || "book.epub").replace(/\.epub$/i, "");
             const tag = String(f.label || ("v" + (f.version_no || 1))).trim();
-            /* 原名里已带标签（如 "..._V1.1"）就别再拼一遍，否则 "X_V1.1_X_V1.1.epub"；
-             * 再加北京时间戳 _YYYYMMDDHHmm，避免重传同名文件互相覆盖（蓝奏同名会冲突）。 */
-            const stamp = bjTime(new Date().toISOString().slice(0, 19).replace("T", " "))
-              .replace(/[^0-9]/g, "").slice(0, 12);
+            /* 文件名保留原名；多版本时把版本标签拼上（原名已带标签就不重复拼）。
+             * 2026-12-19 运营：“蓝奏文件名不用时间戳，就保留原文件名”。 */
             const stem = multi ? (base.indexOf(tag) >= 0 ? base : (base + "_" + tag)) : base;
-            const fname = stem + "_" + stamp + ".epub";
+            const fname = stem + ".epub";
             files.push({
               version_id: f.version_id ? Number(f.version_id) : null,
               label: String(f.label || ""),
