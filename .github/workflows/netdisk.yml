@@ -16,16 +16,18 @@ on:
   workflow_dispatch:
     inputs:
       id:
-        description: "netdisk_shares.id"
-        required: true
+        description: "netdisk_shares.id（mode=check 时留空）"
+        required: false
+        default: ""
       cb:
-        description: "回调令牌（Worker 签发，scope=netdisk）"
-        required: true
+        description: "回调令牌（Worker 签发，scope=netdisk；mode=check 时留空）"
+        required: false
+        default: ""
       worker:
         description: "Worker 基址"
         required: true
       mode:
-        description: "upload / delete"
+        description: "upload / delete / check（Cookie 存活检测）"
         required: false
         default: "upload"
   schedule:
