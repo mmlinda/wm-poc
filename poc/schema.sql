@@ -44,6 +44,25 @@ CREATE TABLE IF NOT EXISTS short_links (
 );
 CREATE INDEX IF NOT EXISTS ix_sl_code ON short_links(code_id, book_id);
 
+-- 按书的分享短链：**一条链接只对应一本书**，群里发这一条即可。
+--
+-- 与 short_links 的区别（两者并存，别混）：
+--   book_links  —— 书级入口，任何拿到链接的人都能打开，进来还要输「QQ + 取件码」；
+--                  换人、换群都不用重新生成链接。
+--   short_links —— 人级回程凭证（谁在什么时候领过），仅供本人重开，不对外分发。
+-- 领取范围/黑名单/分享窗口仍在 claim 时判；链接只负责"指向哪本书 + 什么时候失效"。
+CREATE TABLE IF NOT EXISTS book_links (
+  id         TEXT PRIMARY KEY,                    -- 32 位十六进制，不可枚举
+  admin_id   INTEGER NOT NULL,
+  book_id    INTEGER NOT NULL,
+  note       TEXT DEFAULT '',
+  exp        TEXT NOT NULL,                       -- UTC；到期即 410
+  revoked    INTEGER NOT NULL DEFAULT 0,
+  hits       INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_bl_book ON book_links(admin_id, book_id);
+
 -- 分组与人的多对多：一个人可以同时在多个组（并集，重复导入不覆盖已有关系）
 CREATE TABLE IF NOT EXISTS group_members (
   group_id     INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
@@ -53,7 +72,9 @@ CREATE TABLE IF NOT EXISTS group_members (
 );
 CREATE INDEX IF NOT EXISTS ix_gm_rec ON group_members(recipient_id);
 
--- 黑名单：只挡"再领/再下"，绝不删记录（已发出的那份还要靠它溯源）
+-- 黑名单：只挡"再领/再下"，绝不删记录（门禁与历史核对要用）
+-- 注意：溯源靠的是母本 + 打标密钥（wm_mapping/版本表），**不依赖成品**，
+-- 所以拉黑后成品可以清掉省 R2；成品不是溯源证据。
 CREATE TABLE IF NOT EXISTS blocklist (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   admin_id   INTEGER NOT NULL,
@@ -102,6 +123,7 @@ CREATE TABLE IF NOT EXISTS books (
   link_ttl INTEGER NOT NULL DEFAULT 86400,     -- 短链有效期（秒），默认 1 天
   share_scope TEXT DEFAULT NULL,                      -- JSON {groups:[],qqs:[]}；NULL=不限制
   share_note     TEXT DEFAULT '',
+  claim_mode TEXT NOT NULL DEFAULT 'code',       -- code=取件码 | email=邮箱验证码（读者自助）
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -201,10 +223,6 @@ CREATE TABLE IF NOT EXISTS trace_jobs (
 );
 CREATE INDEX IF NOT EXISTS ix_tj_status ON trace_jobs(status, created_at);
 
--- 同一 dedup_key 只允许一个"在飞"批次：并发 claim 靠它原子收敛成一条
-CREATE UNIQUE INDEX IF NOT EXISTS ux_batch_inflight
-  ON wm_batches(dedup_key) WHERE status IN ('queued','running');
-
 -- 运行时可改的配置（口令 hash 等）
 --
 -- 为什么不放 env：口令要能在网页上改。放 env 就得改 .env + 重新部署，
@@ -254,6 +272,14 @@ CREATE INDEX IF NOT EXISTS ix_batches_live ON wm_batches(status, updated_at);
 -- （不能用 UNIQUE 约束，因为终态行可以有无数条历史，所以是"应用层查重 + 这个索引兜性能"）
 CREATE INDEX IF NOT EXISTS ix_batches_dedup ON wm_batches(dedup_key, status);
 
+-- 同一 dedup_key 只允许一个"在飞"批次：并发 claim 靠它原子收敛成一条。
+-- ⚠️ 这条必须放在 wm_batches 建表【之后】。放前面会让 sqlite3 < schema.sql
+--    在全新库直接报 "no such table: main.wm_batches" 并中断，后面的
+--    files / claim_codes / wm_mapping / r2_usage / nonce 全部建不出来
+--    （2026-11-24 测试报告 D-13 实测：19 张表只建成 13 张）。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_batch_inflight
+  ON wm_batches(dedup_key) WHERE status IN ('queued','running');
+
 -- 成品（领取时按 admin+qq 点查）
 CREATE TABLE IF NOT EXISTS files (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -294,7 +320,7 @@ CREATE TABLE IF NOT EXISTS claim_codes (
   code        TEXT NOT NULL,                      -- 6 位，字符集去掉了 0/O/1/I
   status      TEXT NOT NULL DEFAULT 'active',     -- active | revoked
   uses        INTEGER NOT NULL DEFAULT 0,
-  max_uses    INTEGER NOT NULL DEFAULT 3,
+  max_uses    INTEGER NOT NULL DEFAULT 10,       -- 2026-12-10：新默认 10 次；老库已有行不自动改
   expires_at  TEXT,                               -- NULL = 不过期（UTC ISO8601）
   note        TEXT DEFAULT '',
   verified_at TEXT,                             -- 首次校验通过（开过页面但可能没下）
@@ -306,6 +332,68 @@ CREATE TABLE IF NOT EXISTS claim_codes (
 -- 同一本书里码不能重复；同一本书里一个人只能有一个码
 CREATE UNIQUE INDEX IF NOT EXISTS ux_code_admin_book ON claim_codes(admin_id, book_id, code);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_code_qq         ON claim_codes(admin_id, book_id, qq);
+
+-- 邮箱验证码：读者自助申请，10 分钟有效；只存 hash，不存明文。
+-- 与 claim_codes 的关系：验证通过后内部仍用该 QQ 的隐藏码记账，OTP 只是"认证因子"。
+CREATE TABLE IF NOT EXISTS email_otps (
+  id         TEXT PRIMARY KEY,
+  admin_id   INTEGER NOT NULL,
+  book_id    INTEGER NOT NULL,
+  qq         TEXT NOT NULL,
+  code_hash  TEXT NOT NULL,
+  salt       TEXT NOT NULL,
+  day        TEXT NOT NULL,                     -- 北京时间 YYYY-MM-DD（每人每日 3 次）
+  ip_hash    TEXT DEFAULT '',
+  provider   TEXT DEFAULT '',
+  msg_id     TEXT DEFAULT '',
+  sent_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  expires_at TEXT NOT NULL,
+  attempts   INTEGER NOT NULL DEFAULT 0,
+  used_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_otp_qq_day ON email_otps(admin_id, qq, day);
+CREATE INDEX IF NOT EXISTS ix_otp_book   ON email_otps(admin_id, book_id, sent_at);
+
+-- 发信额度账本：按服务商 × 周期（day/hour/month）累计。
+-- 周期键一律用 UTC：Resend / SendPulse / SMTP2GO 的额度都是按 UTC 自然日/月重置，
+-- 用北京时间计会在这个区间的 00:00-08:00 提前"以为重置了"，从而超发。
+CREATE TABLE IF NOT EXISTS mail_usage (
+  provider   TEXT NOT NULL,
+  kind       TEXT NOT NULL,                     -- day | hour | month
+  period     TEXT NOT NULL,                     -- YYYY-MM-DD | YYYY-MM-DDTHH | YYYY-MM
+  n          INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (provider, kind, period)
+);
+
+-- 通道状态：某家挂了就先跳过（fail_until 之前不再尝试），避免每封信都等超时
+CREATE TABLE IF NOT EXISTS mail_state (
+  provider   TEXT PRIMARY KEY,
+  fail_until TEXT,
+  last_error TEXT DEFAULT '',
+  ok_count   INTEGER NOT NULL DEFAULT 0,
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 发信明细（排障 + 对账；不存正文，不存明文验证码）
+CREATE TABLE IF NOT EXISTS mail_logs (
+  id         TEXT PRIMARY KEY,
+  admin_id   INTEGER,
+  book_id    INTEGER,
+  qq         TEXT,
+  provider   TEXT,
+  ok         INTEGER NOT NULL DEFAULT 0,
+  err        TEXT DEFAULT '',
+  day        TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_mail_logs_day ON mail_logs(day, provider);
+
+-- 取件码是"一人一码、全站通用"：换书不重发码，所以唯一性必须落在 (admin, qq)。
+-- 这条以前只写在 push_codes_release.py 的 ALTER 里，schema.sql 漏了 ——
+-- 全新库会允许同一个人在不同书上各拿一个码，"一人一码"静默失效（check_dual_ddl 抓到的漏项）。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_cc_qq          ON claim_codes(admin_id, qq);
 -- 领取时的点查：先按 (qq, book) 定位行，再比对 code（走索引，不做全表扫）
 CREATE INDEX IF NOT EXISTS ix_code_lookup ON claim_codes(admin_id, book_id, qq);
 CREATE INDEX IF NOT EXISTS ix_code_status ON claim_codes(admin_id, status);
