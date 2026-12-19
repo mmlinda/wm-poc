@@ -1997,7 +1997,7 @@ const ADMIN_HTML = `<!doctype html>
       <div class="sub" id="pmInfo" style="margin-top:8px" aria-live="polite"></div>
       <div id="pmBooks" style="margin-top:8px"></div>
       <div class="row" style="margin-top:10px">
-        <button class="btn" id="pmMark">一键打标所选书</button>
+        <button class="btn" id="pmMark">批量打标</button>
         <button class="btn sm ghost" id="pmMakeList">生成交付清单</button>
         <button class="btn sm ghost" id="pmCopyAll">复制全部</button>
       </div>
@@ -5847,18 +5847,41 @@ function pmSelectedIds() {
     function (c) { return Number(c.getAttribute("data-bid")); });
 }
 
+function pmShareable() {
+  return PM.books.filter(function (b) { return b.in_group; });
+}
+
 function pmRender() {
   var box = $("pmBooks"); if (!box) return;
-  if (!PM.books.length) { box.innerHTML = '<div class="empty">这本书列表为空</div>'; return; }
-  box.innerHTML = PM.books.map(function (b) {
-    var tags = [];
-    tags.push(b.in_group ? '<span class="tag on">在组</span>' : '<span class="tag off">不在组</span>');
-    tags.push(b.link ? '<span class="tag on">有链接</span>' : '<span class="tag off">无链接</span>');
-    return '<label class="chk" style="display:block;margin:4px 0">' +
-      '<input type="checkbox" class="pmbk" data-bid="' + b.id + '"' + (b.in_group ? " checked" : "") + '> ' +
-      '<b>' + esc(b.title) + '</b> ' + tags.join(' ') + '</label>';
-  }).join("");
+  var list = pmShareable();
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">该 QQ 当前所在分组没有可分享的书（确认 TA 已在对应书组，且书的分享范围包含这些组）</div>';
+    return;
+  }
+  /* 默认一本都不勾：管理员按需勾选要交付的书；全选是快捷方式 */
+  box.innerHTML =
+    '<label class="chk" style="display:block;margin:4px 0;font-weight:600">' +
+      '<input type="checkbox" id="pmAll"> 全选（' + list.length + ' 本可分享）</label>' +
+    list.map(function (b) {
+      return '<label class="chk" style="display:block;margin:4px 0 4px 2px">' +
+        '<input type="checkbox" class="pmbk" data-bid="' + b.id + '"> ' +
+        '<b>' + esc(b.title) + '</b> ' +
+        (b.link ? '<span class="tag on">有链接</span>' : '<span class="tag off">无链接</span>') +
+        '</label>';
+    }).join("");
 }
+
+if ($("pmBooks")) $("pmBooks").onchange = function (e) {
+  var t = e.target;
+  if (!t) return;
+  if (t.id === "pmAll") {
+    Array.prototype.forEach.call(this.querySelectorAll(".pmbk"), function (c) { c.checked = t.checked; });
+  } else if (t.classList && t.classList.contains("pmbk")) {
+    var all = this.querySelectorAll(".pmbk");
+    var on = this.querySelectorAll(".pmbk:checked");
+    if ($("pmAll")) $("pmAll").checked = all.length > 0 && on.length === all.length;
+  }
+};
 
 if ($("pmLoad")) $("pmLoad").onclick = function () {
   var qq = ($("pmQQ").value || "").trim();
@@ -5871,7 +5894,7 @@ if ($("pmLoad")) $("pmLoad").onclick = function () {
     pmRender();
     if ($("pmInfo")) $("pmInfo").innerHTML = 'QQ <b>' + esc(qq) + '</b> 所在组：' +
       ((d.groups || []).length ? d.groups.map(function (g) { return esc(g.name); }).join("、") : "（没有分组）") +
-      ' · 勾选要交付的书（在组的已自动勾）';
+      ' · 可分享 <b>' + pmShareable().length + '</b> 本（默认都不勾，请勾选这次要打标交付的书）';
     if ($("pmOut")) $("pmOut").innerHTML = "";
     if ($("pmList")) { $("pmList").style.display = "none"; $("pmList").value = ""; }
   }, function () { if ($("pmInfo")) $("pmInfo").textContent = "网络异常"; });
@@ -5881,7 +5904,7 @@ if ($("pmMark")) $("pmMark").onclick = function () {
   var btn = this;
   if (!PM.qq) { toast("先输入 QQ 点「查书」", "err"); return; }
   var sel = pmSelectedIds();
-  if (!sel.length) { toast("先勾选书", "err"); return; }
+  if (!sel.length) { toast("先勾选要打标的书（可点全选）", "err"); return; }
   btn.disabled = true;
   var out = $("pmOut"); if (out) out.innerHTML = '<div class="sub">提交中…</div>';
   var lines = [], plans = [];
