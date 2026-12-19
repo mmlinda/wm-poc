@@ -812,6 +812,8 @@ def deploy_worker(env_, name="wm-poc"):
         "SENDPULSE_SECRET": env_.get("SENDPULSE_SECRET", ""),
         "SENDPULSE_API_KEY": env_.get("SENDPULSE_API_KEY", ""),   # 新版单 key（优先于 ID+SECRET）
         "SMTP2GO_API_KEY": env_.get("SMTP2GO_API_KEY", ""),
+        # 2026-12-19 蓝奏云 Cookie（网盘备用链接；体检也用它测存活）
+        "LANZOU_COOKIE": env_.get("LANZOU_COOKIE", ""),
     }
     failed = []
     for k, v in secrets.items():
@@ -868,7 +870,7 @@ def deploy_worker(env_, name="wm-poc"):
 SECRET_KEYS = {"TURSO_TOKEN", "GH_PAT", "R2_AK", "R2_SK", "CF_API_TOKEN", "WATCHDOG_TOKEN",
                "CB_SECRET", "DL_SECRET", "POC_SERVER_SECRET", "POC_DB_KEY", "ADMIN_PASS",
                "RESEND_API_KEY", "BREVO_API_KEY", "SENDPULSE_SECRET", "SENDPULSE_API_KEY",
-               "SMTP2GO_API_KEY"}
+               "SMTP2GO_API_KEY", "LANZOU_COOKIE"}
 # 影响 Worker 行为的配置项：任何一个变了就必须重新部署，否则"我明明改了配额却没用"
 DEPLOY_KEYS = ["PUBLIC_HOST", "R2_QUOTA_LIMIT", "RETENTION_HOURS", "ALERT_WEBHOOK", "ALLOW_INJECT",
                "WATCHDOG_TOKEN", "CB_SECRET", "DL_SECRET", "GH_REPO", "WF_FILE", "TRACE_WF", "GH_REF",
