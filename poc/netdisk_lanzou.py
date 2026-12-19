@@ -190,14 +190,39 @@ def lanzou_client_soft(ck):
     return lzy
 
 
-def _ensure_dir(lzy, parent, name):
-    """找/建蓝奏目录（mkdir 内部已存在就返回 id）。返回 folder_id。"""
-    fid = lzy.mkdir(parent, name, "")
-    if isinstance(fid, (tuple, list)):
-        fid = fid[0]
-    fid = int(fid or 0)
-    if fid <= 0:
-        raise RuntimeError("建目录 %r 失败（返回 %s）" % (name, fid))
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+
+def _lz_post(ck, data, query=""):
+    r = requests.post("https://pc.woozooo.com/doupload.php" + query, data=data, cookies=ck,
+                      headers={"User-Agent": _UA, "Referer": "https://pc.woozooo.com/mydisk.php",
+                               "Origin": "https://pc.woozooo.com"}, timeout=30)
+    try:
+        return r.json()
+    except Exception:  # noqa: BLE001
+        raise RuntimeError("蓝奏 task=%s 非 JSON http=%s: %s" % (
+            data.get("task"), r.status_code, " ".join(r.text[:160].split())))
+
+
+def _ensure_dir(ck, parent, name):
+    """找/建蓝奏目录（不依赖 lanzou-api 的 mkdir —— 它的 get_dir_list 会 500/非 JSON）。
+    task=47 列子目录（带 ?uid=ylogin）；task=2 创建（text 返回 folder_id）。"""
+    import re as _re
+    clean = _re.sub(r'[\\/:*?"<>|\s]+', "_", str(name)).strip("_") or "x"
+    uid = str(ck.get("ylogin") or "")
+    q = ("?uid=" + uid) if uid else ""
+    j = _lz_post(ck, {"task": "47", "folder_id": str(parent)}, q)
+    for it in (j.get("text") or []):
+        if str(it.get("name") or "") == clean:
+            return str(it.get("fol_id"))
+    j2 = _lz_post(ck, {"task": "2", "parent_id": str(parent), "folder_name": clean,
+                       "folder_description": ""}, q)
+    if str(j2.get("zt")) != "1":
+        raise RuntimeError("建目录 %r 失败 zt=%s info=%s" % (clean, j2.get("zt"), str(j2.get("info"))[:80]))
+    fid = str(j2.get("text") or "").strip()
+    if not fid:
+        raise RuntimeError("建目录 %r 返回无 id: %s" % (clean, str(j2)[:120]))
     return fid
 
 
@@ -231,9 +256,9 @@ def upload_one(job_id, cb, job):
     lzy = lanzou_client_soft(ck)
     # 归档目录：根 / 打标分享 / 书名 / QQ号
     try:
-        d_root = _ensure_dir(lzy, "-1", "打标分享")
-        d_book = _ensure_dir(lzy, d_root, book_title)
-        d_qq = _ensure_dir(lzy, d_book, qq or "unknown")
+        d_root = _ensure_dir(ck, "-1", "打标分享")
+        d_book = _ensure_dir(ck, d_root, book_title)
+        d_qq = _ensure_dir(ck, d_book, qq or "unknown")
     except Exception as e:  # noqa: BLE001
         post_cb(job_id, cb, {"mode": "upload", "ok": False,
                              "error": ("目录创建失败: %s" % e)[:260]})
