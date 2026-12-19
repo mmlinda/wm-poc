@@ -17,7 +17,7 @@ on:
         description: "溯源工单 id"
         required: true
       file_url:
-        description: "可疑文件下载地址（带 15 分钟 token）"
+        description: "可疑文件下载地址（带 15 分钟 token，只用于下载；回调 token 30 分钟）"
         required: true
       worker:
         description: "Worker 根地址，如 https://xiuxiu.0668899.xyz"
