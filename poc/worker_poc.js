@@ -1909,6 +1909,26 @@ const ADMIN_HTML = `<!doctype html>
     </div>
 
     <div class="card">
+      <h2>按人加多组 <span class="sub">新成员买多本：一次加多个组</span></h2>
+      <div class="sub">单个 QQ 勾多个组一次加入；也可粘贴「QQ 书1、书2」按书名自动匹配分组批量加。</div>
+      <div class="row" style="margin-top:8px">
+        <input id="bgQQ" inputmode="numeric" placeholder="QQ 号（5~12 位）" style="flex:1">
+        <button class="btn sm" id="bgPick">查看 TA 的分组</button>
+      </div>
+      <div class="gchips" id="bgChips" style="margin-top:8px"></div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn sm" id="bgAdd">加入勾选的分组</button>
+        <span class="sub" id="bgOut"></span>
+      </div>
+      <div class="sub" style="margin-top:12px">批量粘贴：每行一个「QQ 书单」，书单用顿号/逗号分隔，会自动找同名（或包含书名）的分组：</div>
+      <textarea id="bgText" rows="3" placeholder="123456789 柔风、刺棠、诛砂&#10;987654321 我家少年郎" style="width:100%;margin-top:6px"></textarea>
+      <div class="row" style="margin-top:6px">
+        <button class="btn sm" id="bgBatch">按书单加组</button>
+      </div>
+      <div class="sub" id="bgBatchOut" style="margin-top:6px"></div>
+    </div>
+
+    <div class="card">
       <h2>导出联系人</h2>
       <div class="sub">按分组导出 QQ、备注与所属分组；可<b>多选分组合并导出</b>，同一个人出现在多个组也只算一行。
         一个分组都不选 = 导出全部分组（去重）。</div>
@@ -1962,6 +1982,31 @@ const ADMIN_HTML = `<!doctype html>
 
   <!-- 发码中心：真三步（一次只显示一步；三个旧面板 id 全部保留，轮询/业务仍按 id 找节点） -->
   <div id="tab-codes" class="hide">
+  <!-- 2026-12-19：模式切换。按书发码=原流程；按人发书=一个 QQ 买多本，一次查书/补打标/出交付清单 -->
+  <div class="steps" id="codeModeTabs" role="tablist" aria-label="发码模式" style="margin-bottom:6px">
+    <button type="button" role="tab" class="on" data-cmode="book">按书发码</button>
+    <button type="button" role="tab" data-cmode="person">按人发书</button>
+  </div>
+  <div id="personPane" class="hide">
+    <div class="card">
+      <h2>按人发书 <span class="sub">一个 QQ 买多本：查书 → 一键补打标 → 统一交付清单</span></h2>
+      <div class="row" style="margin-top:8px">
+        <input id="pmQQ" inputmode="numeric" placeholder="输入 QQ 号（5~12 位）" style="flex:1">
+        <button class="btn" id="pmLoad">查书</button>
+      </div>
+      <div class="sub" id="pmInfo" style="margin-top:8px" aria-live="polite"></div>
+      <div id="pmBooks" style="margin-top:8px"></div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn" id="pmMark">一键打标所选书</button>
+        <button class="btn sm ghost" id="pmMakeList">生成交付清单</button>
+        <button class="btn sm ghost" id="pmCopyAll">复制全部</button>
+      </div>
+      <div id="pmOut" class="sub" style="margin-top:8px" aria-live="polite"></div>
+      <textarea id="pmList" rows="10" readonly style="width:100%;margin-top:8px;display:none;
+        font-family:inherit" placeholder="清单会出现在这里"></textarea>
+      <div class="sub" style="margin-top:6px">链接沿用每本书现有的分享链接（不会新建）；已出成品的书会自动跳过打标。</div>
+    </div>
+  </div>
   <div class="steps" id="codeSteps" role="tablist" aria-label="发码步骤">
     <button type="button" role="tab" data-step="1"><b>①</b>书籍</button>
     <button type="button" role="tab" data-step="2" class="on"><b>②</b>领取人</button>
@@ -2677,6 +2722,8 @@ Array.prototype.forEach.call(document.querySelectorAll("#nav a"), function(a){
 var CODE_STEP = 2;
 function codeStep(n) {
   if (!UI_CODES_V2) { CODE_STEP = 1; return; }
+  /* 按人发书模式下别展开四步面板（否则会把 personPane 顶掉） */
+  if (typeof CODE_MODE !== "undefined" && CODE_MODE === "person") return;
   /* 四步：① 书籍 ② 领取人 ③ 发码方式 ④ 交付与状态 */
   CODE_STEP = Math.min(4, Math.max(1, Number(n) || 1));
   var map = { 1: "book", 2: "people", 3: "gen", 4: "list" };
@@ -5765,6 +5812,198 @@ function fillGaps(d) {
   });
 }
 
+/* ---------- 2026-12-19：发码中心模式切换（按书发码 / 按人发书） ---------- */
+var CODE_MODE = "book";
+function codeMode(mode) {
+  CODE_MODE = mode === "person" ? "person" : "book";
+  var person = CODE_MODE === "person";
+  if ($("codeModeTabs")) Array.prototype.forEach.call($("codeModeTabs").querySelectorAll("button"), function (b) {
+    var on = b.getAttribute("data-cmode") === CODE_MODE;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  if ($("codeSteps")) $("codeSteps").classList.toggle("hide", person);
+  if ($("ctxBar")) $("ctxBar").classList.toggle("hide", person);
+  if ($("personPane")) $("personPane").classList.toggle("hide", !person);
+  if (person) {
+    ["book", "people", "gen", "list"].forEach(function (k) {
+      var el = $("tab-" + k); if (el) el.classList.add("hide");
+    });
+  } else {
+    if (typeof codeStep === "function") codeStep(CODE_STEP || 2);
+  }
+}
+if ($("codeModeTabs")) $("codeModeTabs").onclick = function (e) {
+  var b = e.target && e.target.closest ? e.target.closest("button[data-cmode]") : null;
+  if (!b) return;
+  codeMode(b.getAttribute("data-cmode"));
+};
+
+/* ---------- 2026-12-19：按人发书（一个 QQ 多本书） ---------- */
+var PM = { qq: "", books: [] };
+
+function pmSelectedIds() {
+  return Array.prototype.map.call(document.querySelectorAll("#pmBooks .pmbk:checked"),
+    function (c) { return Number(c.getAttribute("data-bid")); });
+}
+
+function pmRender() {
+  var box = $("pmBooks"); if (!box) return;
+  if (!PM.books.length) { box.innerHTML = '<div class="empty">这本书列表为空</div>'; return; }
+  box.innerHTML = PM.books.map(function (b) {
+    var tags = [];
+    tags.push(b.in_group ? '<span class="tag on">在组</span>' : '<span class="tag off">不在组</span>');
+    tags.push(b.link ? '<span class="tag on">有链接</span>' : '<span class="tag off">无链接</span>');
+    return '<label class="chk" style="display:block;margin:4px 0">' +
+      '<input type="checkbox" class="pmbk" data-bid="' + b.id + '"' + (b.in_group ? " checked" : "") + '> ' +
+      '<b>' + esc(b.title) + '</b> ' + tags.join(' ') + '</label>';
+  }).join("");
+}
+
+if ($("pmLoad")) $("pmLoad").onclick = function () {
+  var qq = ($("pmQQ").value || "").trim();
+  if (!/^\\d{5,12}$/.test(qq)) { toast("填 5~12 位 QQ 号", "err"); return; }
+  if ($("pmInfo")) $("pmInfo").textContent = "查书中…";
+  api("/api/admin/qq/books?qq=" + encodeURIComponent(qq)).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { if ($("pmInfo")) $("pmInfo").textContent = d.error || "查询失败"; return; }
+    PM.qq = qq; PM.books = d.books || [];
+    pmRender();
+    if ($("pmInfo")) $("pmInfo").innerHTML = 'QQ <b>' + esc(qq) + '</b> 所在组：' +
+      ((d.groups || []).length ? d.groups.map(function (g) { return esc(g.name); }).join("、") : "（没有分组）") +
+      ' · 勾选要交付的书（在组的已自动勾）';
+    if ($("pmOut")) $("pmOut").innerHTML = "";
+    if ($("pmList")) { $("pmList").style.display = "none"; $("pmList").value = ""; }
+  }, function () { if ($("pmInfo")) $("pmInfo").textContent = "网络异常"; });
+};
+
+if ($("pmMark")) $("pmMark").onclick = function () {
+  var btn = this;
+  if (!PM.qq) { toast("先输入 QQ 点「查书」", "err"); return; }
+  var sel = pmSelectedIds();
+  if (!sel.length) { toast("先勾选书", "err"); return; }
+  btn.disabled = true;
+  var out = $("pmOut"); if (out) out.innerHTML = '<div class="sub">提交中…</div>';
+  var lines = [], plans = [];
+  (function next(i) {
+    if (i >= sel.length) {
+      if (out) out.innerHTML = lines.join("");
+      if (plans.length) pmPollPlans(plans, btn); else btn.disabled = false;
+      return;
+    }
+    var bid = sel[i];
+    var bk = PM.books.filter(function (b) { return b.id === bid; })[0] || { title: "书" + bid };
+    api("/api/wm/jobs", { method: "POST", body: { book_id: bid, qqs: [PM.qq] } }).then(function (r) {
+      var d = r.data || {};
+      if (d.plan_id) {
+        plans.push({ pid: d.plan_id, title: bk.title });
+        lines.push('<div>' + esc(bk.title) + '：已提交打标（' + (d.per_person || 1) + ' 份）</div>');
+      } else {
+        lines.push('<div>' + esc(bk.title) + '：' + esc(d.message || d.error || "跳过") + '</div>');
+      }
+      next(i + 1);
+    }, function () {
+      lines.push('<div class="bad">' + esc(bk.title) + '：提交失败（网络）</div>');
+      next(i + 1);
+    });
+  })(0);
+};
+
+function pmPollPlans(plans, btn) {
+  var done = 0, ok = 0, fail = 0;
+  var out = $("pmOut");
+  if (out) out.innerHTML += '<div class="sub">打标中…（每 5 秒刷新）</div>';
+  plans.forEach(function (p) {
+    (function tick() {
+      api("/api/wm/plans/" + p.pid).then(function (r) {
+        var d = r.data || {};
+        if (d.status === "done" || d.status === "failed") {
+          if (d.status === "done") ok++; else fail++;
+          done++;
+          if (out) out.innerHTML += '<div>' + esc(p.title) + '：' + (d.status === "done" ? "完成" : "失败") + '</div>';
+          if (done >= plans.length) {
+            if (btn) btn.disabled = false;
+            toast("打标完成 " + ok + " 本" + (fail ? "，失败 " + fail + " 本" : ""), fail ? "err" : "ok");
+            pmMakeList();
+          }
+        } else setTimeout(tick, 5000);
+      }, function () { setTimeout(tick, 6000); });
+    })();
+  });
+}
+
+function pmMakeList() {
+  var sel = pmSelectedIds();
+  var parts = [], missing = [];
+  PM.books.forEach(function (b) {
+    if (sel.indexOf(b.id) < 0) return;
+    if (b.link && b.link.url) parts.push(b.title + "\\n" + b.link.url);
+    else missing.push(b.title);
+  });
+  var txt = parts.join("\\n\\n") + (parts.length ? "\\n" : "");
+  var ta = $("pmList"); if (ta) { ta.style.display = "block"; ta.value = txt; }
+  if ($("pmOut")) $("pmOut").innerHTML = (parts.length ? "交付清单 " + parts.length + " 本（已填入下方，可「复制全部」）" : "所选书都没有有效分享链接") +
+    (missing.length ? '<div class="bad">缺少有效分享链接：' + esc(missing.join("、")) + '（去该书「分享链接」生成）</div>' : "");
+}
+
+if ($("pmMakeList")) $("pmMakeList").onclick = function () { if (!PM.qq) { toast("先查 QQ", "err"); return; } pmMakeList(); };
+if ($("pmCopyAll")) $("pmCopyAll").onclick = function () {
+  if (!PM.qq) { toast("先查 QQ", "err"); return; }
+  pmMakeList();
+  var t = ($("pmList").value || "").trim();
+  if (!t) { toast("清单为空（可能没有有效链接）", "err"); return; }
+  copyText(t, this);
+};
+
+/* ---------- 2026-12-19：联系人一次加多组（单人多选 / 粘贴书单批量） ---------- */
+if ($("bgPick")) $("bgPick").onclick = function () {
+  var qq = ($("bgQQ").value || "").trim();
+  if (!/^\\d{5,12}$/.test(qq)) { toast("填 5~12 位 QQ 号", "err"); return; }
+  Promise.all([
+    api("/api/admin/groups"),
+    api("/api/admin/qq/books?qq=" + encodeURIComponent(qq)),
+  ]).then(function (rs) {
+    var gs = (rs[0].data || {}).groups || [];
+    var inG = ((rs[1].data || {}).groups || []).map(function (g) { return String(g.name); });
+    if ($("bgChips")) $("bgChips").innerHTML = gs.map(function (g) {
+      var on = inG.indexOf(String(g.name)) >= 0;
+      return '<label class="gchip' + (on ? " on" : "") + '"><input type="checkbox" class="bgck" value="' + g.id + '"' +
+        (on ? " checked" : "") + '> ' + esc(g.name) + '</label>';
+    }).join("") || '<span class="sub">还没有分组</span>';
+    if ($("bgOut")) $("bgOut").textContent = "QQ " + qq + " 已在：" + (inG.length ? inG.join("、") : "无");
+  }, function () { toast("查询失败", "err"); });
+};
+if ($("bgAdd")) $("bgAdd").onclick = function () {
+  var qq = ($("bgQQ").value || "").trim();
+  var gids = Array.prototype.map.call(document.querySelectorAll("#bgChips .bgck:checked"),
+    function (c) { return Number(c.value); });
+  if (!gids.length) { toast("先勾选分组", "err"); return; }
+  api("/api/admin/contacts/groups", { method: "POST", body: { qq: qq, group_ids: gids } }).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "失败", "err"); return; }
+    toast("已加入 " + (d.added || []).length + " 个组" +
+      ((d.already || []).length ? "，已在 " + d.already.length + " 个组跳过" : ""), "ok");
+    if ($("bgOut")) $("bgOut").textContent = "加入：" + ((d.added || []).join("、") || "无") +
+      ((d.already || []).length ? "；已跳过：" + d.already.join("、") : "");
+    $("bgPick").click();
+  });
+};
+if ($("bgBatch")) $("bgBatch").onclick = function () {
+  var t = ($("bgText").value || "").trim();
+  if (!t) { toast("先粘贴 QQ+书单", "err"); return; }
+  api("/api/admin/contacts/batch-groups", { method: "POST", body: { text: t } }).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "失败", "err"); return; }
+    if ($("bgBatchOut")) $("bgBatchOut").innerHTML = (d.results || []).map(function (x) {
+      if (x.error) return '<div class="bad">' + esc(x.raw) + '：' + esc(x.error) + '</div>';
+      return '<div>' + esc(x.qq) + '：加入 ' + esc((x.added || []).join("、") || "（无新增）") +
+        ((x.already || []).length ? '；已在 ' + esc(x.already.join("、")) : '') +
+        ((x.missing || []).length ? '；<span class="bad">没找到分组：' + esc(x.missing.join("、")) + '</span>' : '') + '</div>';
+    }).join("");
+    toast("处理完成 " + (d.results || []).length + " 行", "ok");
+  });
+};
+
 function pollMark(pid, btn, totalHint, refreshGaps) {
   MARK.plan = pid;
   if (!MARK.startedAt) MARK.startedAt = Date.now();
@@ -6016,7 +6255,7 @@ function showNdLink(row, btn) {
     (row.share_pwd ? ("  提取码：" + row.share_pwd) : "");
   var exp = row.expires_bj || ndBj(row.expires_at);
   var meta = (exp ? ("到期 " + exp + "（北京时间）") : "默认 1 天有效") +
-             (vs.length > 1 ? (" · 共 " + vs.length + " 个版本（主链接=最末尾版本，其余版本在「网盘备用链接」里逐个复制）") : "");
+             (vs.length ? (" · 共 " + vs.length + " 个版本（一个链接含目录下全部版本）") : "");
   showLinkBox(txt, meta, "网盘备用链接（蓝奏云）");
   toast("网盘链接已生成，可复制", "ok");
   if (typeof loadNetdiskShares === "function") loadNetdiskShares();
@@ -6078,18 +6317,13 @@ function loadNetdiskShares() {
       var exp = x.expires_bj || ndBj(x.expires_at);
       var expired = x.status === "ready" && x.expires_at && String(x.expires_at) <= now;
       var expTxt = exp ? ("到期 " + exp + (expired ? "（已过期）" : "") + " 北京时间") : "";
+      /* 一个链接 = 「书 + QQ」目录（含全部当前版本），复制按钮只有一个 */
       var versBtns = "";
-      if (vs.length) {
-        versBtns = vs.map(function (v, i) {
-          var nm = String(v.filename || ("版本" + (i + 1))).replace(/\.epub$/i, "");
-          if (nm.length > 16) nm = nm.slice(0, 16) + "…";
-          return '<button class="mini" data-ndcopy="' + esc(String(v.share_url || "") +
-            (v.share_pwd ? ("  提取码：" + v.share_pwd) : "")) + '" title="' + esc(String(v.filename || "")) +
-            '">复制 ' + esc(nm) + '</button>';
-        }).join("");
-      } else if (x.share_url) {
+      if (x.share_url) {
         versBtns = '<button class="mini" data-ndcopy="' +
-          esc(String(x.share_url) + (x.share_pwd ? ("  提取码：" + x.share_pwd) : "")) + '">复制链接</button>';
+          esc(String(x.share_url) + (x.share_pwd ? ("  提取码：" + x.share_pwd) : "")) +
+          '" title="' + esc(vs.map(function (v) { return v.filename || ""; }).filter(Boolean).join(" / ")) +
+          '">复制链接</button>';
       }
       return '<div class="cr"><div class="cr-top">' +
         '<input type="checkbox" class="ndck" data-ndck="' + esc(x.id) + '">' +
@@ -9636,6 +9870,116 @@ export default {
         }
 
         /* ---------- 分组 ---------- */
+        /* ---------- 2026-12-19：新成员购书批量交付（按 QQ 聚合） ---------- */
+        /* 按人查书：这个 QQ 在哪些组 → 对应哪些书（组名≈书名）+ 每本书已有的有效分享链接 */
+        if (p === "/api/admin/qq/books" && req.method === "GET") {
+          const qq = String(url.searchParams.get("qq") || "").trim();
+          if (!/^\d{5,12}$/.test(qq)) return j({ ok: false, error: "填 5~12 位 QQ 号" }, 400, origin);
+          const gs = rowsToObjs(await sql(env,
+            `SELECT DISTINCT g.id, g.name FROM recipients r
+               JOIN group_members gm ON gm.recipient_id = r.id
+               JOIN groups g ON g.id = gm.group_id
+              WHERE r.admin_id=? AND r.qq=? ORDER BY g.sort, g.id`, [adminId, qq]));
+          const gnames = gs.map((g) => String(g.name || "").trim()).filter(Boolean);
+          const bks = rowsToObjs(await sql(env,
+            "SELECT id, title, share_status FROM books WHERE admin_id=? ORDER BY id", [adminId]));
+          const lks = rowsToObjs(await sql(env,
+            `SELECT book_id, id, exp FROM book_links
+              WHERE admin_id=? AND revoked=0 AND exp > datetime('now')
+              ORDER BY created_at DESC, id DESC`, [adminId]));
+          const linkMap = new Map();
+          for (const l of lks) {
+            const k = Number(l.book_id);
+            if (!linkMap.has(k)) linkMap.set(k, l);
+          }
+          const books = bks.map((b) => {
+            const title = String(b.title || "");
+            const inGroup = gnames.some((n) =>
+              n === title || n.indexOf(title) >= 0 || (title && title.indexOf(n) >= 0));
+            const l = linkMap.get(Number(b.id));
+            return {
+              id: Number(b.id), title, share_status: b.share_status || "",
+              in_group: inGroup,
+              link: l ? { id: l.id, url: `${env.PUBLIC_BASE}/s/${l.id}`,
+                          exp: l.exp, exp_bj: bjTime(l.exp) } : null,
+            };
+          });
+          return j({ ok: true, qq, groups: gs.map((g) => ({ id: Number(g.id), name: String(g.name) })),
+                     books }, 200, origin);
+        }
+
+        /* 一个 QQ 一次加入多个分组（已在该组的跳过并返回） */
+        if (p === "/api/admin/contacts/groups" && req.method === "POST") {
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const qq = String(b.qq || "").trim();
+          if (!/^\d{5,12}$/.test(qq)) return j({ ok: false, error: "填 5~12 位 QQ 号" }, 400, origin);
+          const gids = [...new Set((Array.isArray(b.group_ids) ? b.group_ids : []).map(Number).filter(Boolean))];
+          if (!gids.length) return j({ ok: false, error: "至少勾选一个分组" }, 400, origin);
+          const ph = gids.map(() => "?").join(",");
+          const gs = rowsToObjs(await sql(env,
+            `SELECT id, name FROM groups WHERE admin_id=? AND id IN (${ph})`, [adminId, ...gids]));
+          if (!gs.length) return j({ ok: false, error: "分组不存在" }, 404, origin);
+          const ids = await ensureRecipients(env, adminId, [qq], "");
+          const rid = ids[0] && ids[0].id;
+          const cur = new Set(rowsToObjs(await sql(env,
+            "SELECT group_id FROM group_members WHERE recipient_id=?", [rid]))
+            .map((r) => Number(r.group_id)));
+          const toAdd = gs.filter((g) => !cur.has(Number(g.id)));
+          if (toAdd.length) {
+            await sqlMany(env, toAdd.map((g) => ({
+              q: "INSERT OR IGNORE INTO group_members(group_id,recipient_id) VALUES(?,?)",
+              args: [Number(g.id), rid],
+            })));
+          }
+          return j({ ok: true, qq,
+                     added: toAdd.map((g) => String(g.name)),
+                     already: gs.filter((g) => cur.has(Number(g.id))).map((g) => String(g.name)) },
+                   200, origin);
+        }
+
+        /* 粘贴批量：每行「QQ 书1、书2」→ 按书名匹配分组并加入 */
+        if (p === "/api/admin/contacts/batch-groups" && req.method === "POST") {
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const text = String(b.text || "");
+          if (!text.trim()) return j({ ok: false, error: "粘贴内容为空" }, 400, origin);
+          const gs = rowsToObjs(await sql(env,
+            "SELECT id, name FROM groups WHERE admin_id=? ORDER BY sort, id", [adminId]));
+          const lines = text.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).slice(0, 200);
+          const results = [];
+          for (const line of lines) {
+            const m = line.match(/^(\d{5,12})[\s,，:：\t]+(.+)$/);
+            if (!m) { results.push({ raw: line.slice(0, 40), ok: false, error: "格式：QQ 书1、书2" }); continue; }
+            const qq = m[1];
+            const names = m[2].split(/[、,，;；\s]+/).map((x) => x.trim()).filter(Boolean);
+            const matched = [], missing = [];
+            for (const nm of names) {
+              let g = gs.find((x) => String(x.name).trim() === nm);
+              if (!g) g = gs.find((x) => String(x.name).indexOf(nm) >= 0 || nm.indexOf(String(x.name).trim()) >= 0);
+              if (g) { if (!matched.some((x) => Number(x.id) === Number(g.id))) matched.push(g); }
+              else missing.push(nm);
+            }
+            const ids = await ensureRecipients(env, adminId, [qq], "");
+            const rid = ids[0] && ids[0].id;
+            const cur = new Set(rowsToObjs(await sql(env,
+              "SELECT group_id FROM group_members WHERE recipient_id=?", [rid]))
+              .map((r) => Number(r.group_id)));
+            const addG = matched.filter((g) => !cur.has(Number(g.id)));
+            if (addG.length) {
+              await sqlMany(env, addG.map((g) => ({
+                q: "INSERT OR IGNORE INTO group_members(group_id,recipient_id) VALUES(?,?)",
+                args: [Number(g.id), rid],
+              })));
+            }
+            results.push({ qq,
+                           added: addG.map((g) => String(g.name)),
+                           already: matched.filter((g) => cur.has(Number(g.id))).map((g) => String(g.name)),
+                           missing });
+          }
+          return j({ ok: true, results }, 200, origin);
+        }
+
         if (p === "/api/admin/groups" && req.method === "GET") {
           const gs = rowsToObjs(await sql(env,
             `SELECT g.id, g.name, g.note, g.sort,
@@ -11735,30 +12079,37 @@ export default {
         if (row.status !== "pending") {
           return j({ ok: false, code: "STALE", error: "任务已处理过（不接受重复回调）" }, 409, origin);
         }
-        /* 多版本：b.versions = [{version_id,filename,remote_id,share_url,share_pwd}]，
-         * 主链接 = 最末尾（数组最后一个）；兼容旧的单文件 b.share_url。 */
-        let versions = Array.isArray(b.versions) ? b.versions.filter((v) => v && v.share_url) : [];
-        if (!versions.length && b.ok && b.share_url) {
+        /* 2026-12-19 运营最终口径：一个分享链接 = 「书 + QQ」目录（含该 QQ 这本书的全部当前版本）。
+         * b = {mode:'upload', ok:true, share_url(文件夹分享链接), share_pwd, folder_id,
+         *      versions:[{version_id, filename, remote_id(文件 id), label}]}
+         * remote_id 存 QQ 目录 id（删除/过期按目录删）；versions 只留文件名+文件 id。
+         * 兼容旧的单文件回调（b.share_url + 无 versions）。 */
+        let versions = Array.isArray(b.versions)
+          ? b.versions.filter((v) => v && (v.filename || v.remote_id)).map((v) => ({
+              version_id: v.version_id ?? null, filename: String(v.filename || ""),
+              remote_id: String(v.remote_id || ""), label: String(v.label || ""),
+            }))
+          : [];
+        const mainUrl = String(b.share_url || "").trim();
+        if (!versions.length && b.ok && mainUrl) {
           versions = [{ version_id: row.version_id || null, filename: row.filename || "",
-                        remote_id: String(b.remote_id || ""), share_url: String(b.share_url),
-                        share_pwd: String(b.share_pwd || "") }];
+                        remote_id: String(b.remote_id || ""), label: "" }];
         }
-        if (!b.ok || !versions.length) {
+        if (!b.ok || !mainUrl) {
           await sql(env,
             "UPDATE netdisk_shares SET status='failed', error=?, updated_at=datetime('now') WHERE id=?",
             [String(b.error || "上传失败").slice(0, 300), id]);
           return j({ ok: true, failed: true }, 200, origin);
         }
-        const primary = versions[versions.length - 1];
-        /* 默认 1 天有效；到期由 Actions 定时清理删蓝奏文件 */
+        const dirId = String(b.folder_id || b.remote_id || "");
+        /* 默认 1 天有效；到期由 Actions 定时清理删蓝奏目录 */
         const days = Math.max(1, Math.min(30, Number(b.expire_days || 1)));
         const exp = new Date(Date.now() + days * 86400000).toISOString().slice(0, 19).replace("T", " ");
         await sql(env,
           `UPDATE netdisk_shares SET status='ready', share_url=?, share_pwd=?, remote_id=?,
                   versions=?, expires_at=?, error=NULL, updated_at=datetime('now') WHERE id=?`,
-          [String(primary.share_url).slice(0, 500), String(primary.share_pwd || "").slice(0, 20),
-           String(primary.remote_id || "").slice(0, 100),
-           JSON.stringify(versions).slice(0, 4000), exp, id]);
+          [mainUrl.slice(0, 500), String(b.share_pwd || "").slice(0, 20),
+           dirId.slice(0, 100), JSON.stringify(versions).slice(0, 4000), exp, id]);
         return j({ ok: true, status: "ready", expires_at: exp, versions: versions.length }, 200, origin);
       }
       if (p === "/api/netdisk/health" && req.method === "POST") {
