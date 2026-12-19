@@ -9,8 +9,12 @@
   3) clean：workflow schedule 每天跑 → 拉 /api/netdisk/expired 过期+删除中列表 → 逐个删
 
 需要的 GitHub Secrets：
-  LANZOU_USER / LANZOU_PASS   蓝奏云小号账号密码（必需）
-  WATCHDOG_TOKEN              Worker 的 env.WATCHDOG_TOKEN（定时清理用）
+  LANZOU_COOKIE    蓝奏云小号登录 Cookie（必需，浏览器登录后复制；含 ylogin / phpdisk_info）
+  WATCHDOG_TOKEN    Worker 的 env.WATCHDOG_TOKEN（定时清理用）
+
+⚠️ 蓝奏已关闭账号密码登录（lanzou-api 的 login 文档标注"已弃用"），必须用 Cookie：
+   浏览器登录蓝奏云 → F12 → Application → Cookies → 复制 pc.woozooo.com 下全部
+   → 拼成 "k=v; k2=v2" 一整串填进 Secret。Cookie 几个月有效，失效后重配即可。
 
 依赖：pip install requests lanzou-api
 （lanzou-api 是社区维护的蓝奏非官方 SDK；接口偶发变动时看日志里的 err 字段）
@@ -25,8 +29,7 @@ WORKER = (os.environ.get("ND_WORKER") or "").rstrip("/")
 JOB_ID = os.environ.get("ND_ID") or ""
 JOB_CB = os.environ.get("ND_CB") or ""
 MODE = (os.environ.get("ND_MODE") or "upload").strip()
-LZ_USER = os.environ.get("LANZOU_USER") or ""
-LZ_PASS = os.environ.get("LANZOU_PASS") or ""
+LZ_COOKIE = os.environ.get("LANZOU_COOKIE") or ""
 WATCHDOG = os.environ.get("WATCHDOG_TOKEN") or ""
 
 
@@ -52,10 +55,23 @@ def get_job(job_id, cb, mode):
     return r.json()
 
 
+def _parse_cookie(raw):
+    """把 "a=1; b=2" 解析成 dict（cookie 值里可能有 "="，只按第一个切）。"""
+    out = {}
+    for part in (raw or "").replace("\n", "").replace("\r", "").split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        if k.strip():
+            out[k.strip()] = v.strip()
+    return out
+
+
 def lanzou_client():
-    """懒初始化蓝奏 SDK；兼容两种常见包名。"""
-    if not LZ_USER or not LZ_PASS:
-        raise RuntimeError("缺 LANZOU_USER / LANZOU_PASS（GitHub Secrets）")
+    """Cookie 登录（密码登录已被蓝奏废弃）。"""
+    if not LZ_COOKIE:
+        raise RuntimeError("缺 LANZOU_COOKIE（GitHub Secrets：浏览器登录蓝奏后复制 Cookie）")
     try:
         from lanzou.api import LanZouCloud  # type: ignore
     except Exception:  # noqa: BLE001
@@ -63,11 +79,13 @@ def lanzou_client():
             from lanzou import LanZouCloud  # type: ignore
         except Exception as e:  # noqa: BLE001
             raise RuntimeError("没装 lanzou-api 或导入失败: %s" % e)
+    ck = _parse_cookie(LZ_COOKIE)
+    if "ylogin" not in ck:
+        raise RuntimeError("Cookie 里没有 ylogin（要复制 pc.woozooo.com 的完整 Cookie）")
     lzy = LanZouCloud()
-    code = lzy.login(LZ_USER, LZ_PASS)
-    # 常见返回：0 成功；也有返回 None/True 的版本
-    if code not in (0, None, True):
-        raise RuntimeError("蓝奏登录失败 code=%s（可能触发滑块/验证码，换 cookie 或稍后再试）" % code)
+    code = lzy.login_by_cookie(ck)
+    if code != LanZouCloud.SUCCESS:
+        raise RuntimeError("蓝奏 Cookie 登录失败 code=%s（Cookie 过期/不完整，重新复制）" % code)
     return lzy
 
 
@@ -106,32 +124,22 @@ def upload_one(job_id, cb, job):
                                 "error": "文件 %.1fMB 超过蓝奏单文件 100MB 限制" % (size / 1048576.0)})
             return
         lzy = lanzou_client()
-        ret = lzy.upload_file(tmp)
-        # 兼容 (code, fid) / code / 对象
-        fid = 0
-        code = 0
-        if isinstance(ret, (tuple, list)):
-            if len(ret) >= 2:
-                code, fid = ret[0], ret[1]
-            elif len(ret) == 1:
-                code = ret[0]
-        elif isinstance(ret, int):
-            code = ret
-        if not fid:
-            fid = _find_fid(lzy, os.path.basename(tmp))
-        if not fid:
+        from lanzou.api import LanZouCloud  # type: ignore
+        got = []
+
+        def _on_uploaded(fid, is_file=True):
+            if is_file:
+                got.append(int(fid))
+
+        code = lzy.upload_file(tmp, uploaded_handler=_on_uploaded)
+        fid = got[0] if got else 0
+        if code != LanZouCloud.SUCCESS or not fid:
             post_cb(job_id, cb, {"mode": "upload", "ok": False,
-                                "error": "上传返回 code=%s 但拿不到文件 id" % (code,)})
+                                "error": "上传失败 code=%s fid=%s（蓝奏可能限制上传或 Cookie 失效）" % (code, fid)})
             return
         info = lzy.get_share_info(fid)
-        share_url = ""
-        pwd = ""
-        if isinstance(info, dict):
-            share_url = info.get("share_url") or ""
-            pwd = info.get("passwd") or info.get("pwd") or ""
-        else:
-            share_url = str(getattr(info, "share_url", "") or "")
-            pwd = str(getattr(info, "passwd", "") or getattr(info, "pwd", "") or "")
+        share_url = str(getattr(info, "url", "") or "")
+        pwd = str(getattr(info, "pwd", "") or "")
         if not share_url:
             post_cb(job_id, cb, {"mode": "upload", "ok": False,
                                 "error": "拿到文件 id=%s 但没取到分享链接" % fid})
@@ -159,10 +167,7 @@ def delete_one(job_id, cb, remote_id):
         if not fid:
             post_cb(job_id, cb, {"mode": "delete", "ok": True})
             return
-        try:
-            lzy.delete_file(fid)
-        except TypeError:
-            lzy.delete_file([fid])
+        lzy.delete(fid, is_file=True)
         post_cb(job_id, cb, {"mode": "delete", "ok": True})
     except Exception as e:  # noqa: BLE001
         log("delete 异常: %s" % e)
