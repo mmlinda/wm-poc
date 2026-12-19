@@ -1614,7 +1614,7 @@ const CAT_PAGE_TPL = [
 '    var arr = m[b.id]||[]; if(!arr.length) return;',
 '    var sum = arr.reduce(function(a,it){ return a+(it.is_free?0:priceOf(it)); },0);',
 '    var save = Math.max(0, sum - Number(b.price||0));',
-'    html += "<div class=\\"bundlebox\\"><b>" + esc(b.name) + "</b>（共 " + arr.length + " 本）<br>包含：" + arr.map(function(x){ return esc(x.title); }).join("、") +',
+'    html += "<div class=\\"bundlebox\\"><b>" + esc(b.name) + "</b>（共 " + arr.length + " 本）<br>包含：" + arr.map(function(x){ return "《" + esc(x.title) + "》"; }).join("、") +',
 '      "<br>单买合计：¥" + fmt(sum) + "　打包价：<b style=\\"color:#c0392b\\">¥" + fmt(b.price) + "</b>　可省：¥" + fmt(save) +',
 '      "<div class=\\"hint\\">组内 " + arr.length + " 本全部勾选才按打包价；未集齐按单本价累加</div></div>";',
 '  });',
