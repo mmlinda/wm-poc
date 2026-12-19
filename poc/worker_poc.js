@@ -11679,10 +11679,13 @@ export default {
             const tk = await makeToken(env, "netdiskdl", key, 1800);
             const base = String(f.filename || row.filename || "book.epub").replace(/\.epub$/i, "");
             const tag = String(f.label || ("v" + (f.version_no || 1))).trim();
+            /* 原名里已带标签（如 "..._V1.1"）就别再拼一遍，否则 "X_V1.1_X_V1.1.epub" */
+            const fname = multi ? ((base.indexOf(tag) >= 0 ? base : (base + "_" + tag)) + ".epub")
+                                : (f.filename || row.filename || "book.epub");
             files.push({
               version_id: f.version_id ? Number(f.version_id) : null,
               label: String(f.label || ""),
-              filename: (multi ? (base + "_" + tag + ".epub") : (f.filename || row.filename || "book.epub")),
+              filename: fname,
               size: Number(f.size || 0), r2_key: key,
               download_url: `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(key)}&t=${encodeURIComponent(tk)}&nd=1`,
             });
