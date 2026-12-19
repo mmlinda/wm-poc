@@ -128,6 +128,53 @@ def _find_fid(lzy, name):
     return 0
 
 
+def _upload_raw(ck, path, filename):
+    """自己走 multipart 上传到 fileup.php：lanzou-api 的 upload_file 会把
+    requests 异常全吞成 code=9（NETWORK_ERROR），看不到到底超时/被拒/返回了什么。
+    这里直接发，失败把 status/body/异常 原样抛出给回调显示。"""
+    import requests as _rq
+    sess = _rq.Session()
+    sess.cookies.update(ck)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://pc.woozooo.com/mydisk.php",
+        "Origin": "https://pc.woozooo.com",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    }
+    data = {"task": "1", "vie": "2", "ve": "2", "id": "WU_FILE_0",
+            "folder_id_bb_n": "-1", "name": filename}
+    with open(path, "rb") as fh:
+        files = {"upload_file": (filename, fh, "application/octet-stream")}
+        r = sess.post("https://pc.woozooo.com/fileup.php", data=data, files=files,
+                      headers=headers, timeout=600)
+    log("fileup http=%s body=%s" % (r.status_code, " ".join(r.text[:200].split())))
+    if r.status_code != 200:
+        raise RuntimeError("fileup HTTP %s: %s" % (r.status_code, " ".join(r.text[:150].split())))
+    try:
+        j = r.json()
+    except Exception:  # noqa: BLE001
+        raise RuntimeError("fileup 非 JSON: " + " ".join(r.text[:180].split()))
+    if str(j.get("zt")) != "1":
+        raise RuntimeError("fileup zt=%s info=%s" % (j.get("zt"), str(j.get("info"))[:120]))
+    fid = int(j["text"][0]["id"])
+    if not fid:
+        raise RuntimeError("fileup 返回没有 id")
+    return fid
+
+
+def lanzou_client_soft(ck):
+    """只把 cookie 装进 session 的 LanZouCloud（get_share_info 走 doupload，不需要 login 判断）。"""
+    try:
+        from lanzou.api import LanZouCloud  # type: ignore
+    except Exception:  # noqa: BLE001
+        from lanzou import LanZouCloud  # type: ignore
+    lzy = LanZouCloud()
+    lzy._uid = ck.get("ylogin", 0)
+    lzy._session.cookies.update(ck)
+    return lzy
+
+
 def upload_one(job_id, cb, job):
     """下载成品 → 上传蓝奏 → 取分享链接 → 回调。"""
     url = job.get("download_url") or ""
@@ -149,20 +196,24 @@ def upload_one(job_id, cb, job):
             post_cb(job_id, cb, {"mode": "upload", "ok": False,
                                 "error": "文件 %.1fMB 超过蓝奏单文件 100MB 限制" % (size / 1048576.0)})
             return
-        lzy = lanzou_client()
-        from lanzou.api import LanZouCloud  # type: ignore
-        got = []
-
-        def _on_uploaded(fid, is_file=True):
-            if is_file:
-                got.append(int(fid))
-
-        code = lzy.upload_file(tmp, uploaded_handler=_on_uploaded)
-        fid = got[0] if got else 0
-        if code != LanZouCloud.SUCCESS or not fid:
+        ck = _parse_cookie(LZ_COOKIE)
+        # 先确认登录态（task5 zt=1），不走 lzy.login_by_cookie 的 account 页面判断
+        import requests as _rq2
+        chk = _rq2.post("https://pc.woozooo.com/doupload.php",
+                        data={"task": "5", "folder_id": "-1", "pg": "1"},
+                        cookies=ck, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://pc.woozooo.com/mydisk.php"},
+                        timeout=20)
+        try:
+            if str(chk.json().get("zt")) != "1":
+                post_cb(job_id, cb, {"mode": "upload", "ok": False,
+                                     "error": "蓝奏 Cookie 未登录（task5 zt=%s）" % chk.json().get("zt")})
+                return
+        except Exception:  # noqa: BLE001
             post_cb(job_id, cb, {"mode": "upload", "ok": False,
-                                "error": "上传失败 code=%s fid=%s（蓝奏可能限制上传或 Cookie 失效）" % (code, fid)})
+                                 "error": "蓝奏登录态检查异常: " + " ".join(chk.text[:120].split())})
             return
+        fid = _upload_raw(ck, tmp, os.path.basename(tmp))
+        lzy = lanzou_client_soft(ck)
         info = lzy.get_share_info(fid)
         share_url = str(getattr(info, "url", "") or "")
         pwd = str(getattr(info, "pwd", "") or "")
