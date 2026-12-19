@@ -1280,7 +1280,122 @@ async function ensureCatalog(env) {
     { q: "CREATE INDEX IF NOT EXISTS ix_ci_admin ON catalog_items(admin_id, sort, id)", args: [] },
     { q: "CREATE INDEX IF NOT EXISTS ix_cl_token ON catalog_links(token)", args: [] },
   ]);
+  /* 2026-12-19：同一本书只能有一条书单记录（防并发双击/重复添加） */
+  try {
+    await sql(env, "CREATE UNIQUE INDEX IF NOT EXISTS ux_ci_book ON catalog_items(admin_id, book_id) WHERE book_id IS NOT NULL");
+  } catch (_) { /* 已有重复数据时建不了，靠应用层查重 */ }
   _catalogReady = true;
+}
+
+/* ---------- 2026-12-19：从母本 epub 提取封面 ---------- */
+function _u16(b, i) { return b[i] | (b[i + 1] << 8); }
+function _u32(b, i) { return (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0; }
+async function _inflateRaw(u8) {
+  const ds = new DecompressionStream("deflate-raw");
+  const resp = new Response(new Blob([u8]).stream().pipeThrough(ds));
+  return new Uint8Array(await resp.arrayBuffer());
+}
+async function _zipParse(buf) {
+  const b = new Uint8Array(buf);
+  let eocd = -1;
+  const lo = Math.max(0, b.length - 22 - 65535);
+  for (let i = b.length - 22; i >= lo; i--) {
+    if (b[i] === 0x50 && b[i + 1] === 0x4b && b[i + 2] === 0x05 && b[i + 3] === 0x06) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error("not zip");
+  const cnt = _u16(b, eocd + 10);
+  let off = _u32(b, eocd + 16);
+  const entries = {};
+  for (let k = 0; k < cnt && off + 46 <= b.length; k++) {
+    if (_u32(b, off) !== 0x02014b50) break;
+    const method = _u16(b, off + 10);
+    const csize = _u32(b, off + 20);
+    const nlen = _u16(b, off + 28), elen = _u16(b, off + 30), clen = _u16(b, off + 32);
+    const loff = _u32(b, off + 42);
+    const name = new TextDecoder().decode(b.subarray(off + 46, off + 46 + nlen));
+    entries[name] = { method, csize, loff };
+    off += 46 + nlen + elen + clen;
+  }
+  return { b, entries };
+}
+async function _zipRead(pz, name) {
+  const e = pz.entries[name];
+  if (!e) return null;
+  const nlen = _u16(pz.b, e.loff + 26), elen = _u16(pz.b, e.loff + 28);
+  const start = e.loff + 30 + nlen + elen;
+  const raw = pz.b.subarray(start, start + e.csize);
+  if (e.method === 0) return raw;
+  if (e.method === 8) return await _inflateRaw(raw);
+  return null;
+}
+async function extractEpubCover(buf) {
+  const pz = await _zipParse(buf);
+  const names = Object.keys(pz.entries);
+  const opfName = names.filter((n) => /\.opf$/i.test(n))[0] || "";
+  let coverPath = "";
+  if (opfName) {
+    const opfBytes = await _zipRead(pz, opfName);
+    const opf = opfBytes ? new TextDecoder().decode(opfBytes) : "";
+    const base = opfName.replace(/[^/]+$/, "");
+    let m = opf.match(/<meta[^>]+name=["']cover["'][^>]+content=["']([^"']+)["']/i)
+         || opf.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']cover["']/i);
+    if (m) {
+      const id = m[1];
+      const im = opf.match(new RegExp('<item[^>]+id=["\']' + id.replace(/[^a-zA-Z0-9_-]/g, "") + '["\'][^>]*>', "i"));
+      if (im) {
+        const hm = im[0].match(/href=["']([^"']+)["']/i);
+        if (hm) coverPath = base + decodeURIComponent(hm[1]);
+      }
+    }
+    if (!coverPath) {
+      const re = /<item[^>]+>/ig; let t;
+      while ((t = re.exec(opf))) {
+        if (/media-type=["']image\//i.test(t[0]) && /cover/i.test(t[0])) {
+          const hm = t[0].match(/href=["']([^"']+)["']/i);
+          if (hm) { coverPath = base + decodeURIComponent(hm[1]); break; }
+        }
+      }
+    }
+  }
+  if (!coverPath || !pz.entries[coverPath]) {
+    coverPath = names.filter((n) => /(^|\/)cover[^/]*\.(jpe?g|png|gif|webp)$/i.test(n))[0]
+      || names.filter((n) => /\/cover[^/]*\.(jpe?g|png|gif|webp)$/i.test(n))[0] || "";
+  }
+  if (!coverPath || !pz.entries[coverPath]) return null;
+  const data = await _zipRead(pz, coverPath);
+  if (!data || !data.length) return null;
+  const em = coverPath.match(/\.(jpe?g|png|gif|webp)$/i);
+  let ext = em ? em[1].toLowerCase() : "jpg";
+  if (ext === "jpeg") ext = "jpg";
+  return { data, ext, contentType: ext === "jpg" ? "image/jpeg" : "image/" + ext };
+}
+/* 取/生成母本封面 → 存 R2 covers/book-<id>，返回公开 URL /c/book-<id> */
+async function ensureBookCover(env, adminId, bookId) {
+  const name = "book-" + bookId;
+  try {
+    const h = await env.BUCKET.head("covers/" + name);
+    if (h) return `${env.PUBLIC_BASE}/c/${name}`;
+  } catch (_) { /* 没有缓存 */ }
+  try {
+    const bk = rowsToObjs(await sql(env,
+      "SELECT r2_key FROM books WHERE id=? AND admin_id=?", [bookId, adminId]))[0];
+    let key = bk && bk.r2_key ? String(bk.r2_key) : "";
+    if (!key) {
+      const v = rowsToObjs(await sql(env,
+        "SELECT r2_key FROM book_versions WHERE book_id=? AND is_current=1 ORDER BY id LIMIT 1",
+        [bookId]))[0];
+      key = v && v.r2_key ? String(v.r2_key) : "";
+    }
+    if (!key) return "";
+    const obj = await env.BUCKET.get(key);
+    if (!obj) return "";
+    const buf = await obj.arrayBuffer();
+    const cov = await extractEpubCover(buf);
+    if (!cov) return "";
+    await env.BUCKET.put("covers/" + name, cov.data,
+      { httpMetadata: { contentType: cov.contentType } });
+    return `${env.PUBLIC_BASE}/c/${name}`;
+  } catch (_) { return ""; }
 }
 const catNow = () => new Date().toISOString().slice(0, 19).replace("T", " ");
 function catRandHex(n) {
@@ -1407,7 +1522,7 @@ const CAT_PAGE_TPL = [
 '<div class="chips" id="chips"></div>',
 '<main id="main"><div class="empty">加载中…</div></main>',
 '<div id="calc"></div>',
-'<div class="hint">1. 免费书勾选不计价　2. 打包组内书全部勾选才享打包价，未集齐按单本价累加　3. 不参与打包的书按单本价　4. 本页仅用于价格试算说明，不提供真实购买</div>',
+'<div class="hint"><div>1. 免费书勾选不计价</div><div>2. 打包组内书全部勾选才享打包价，未集齐按单本价累加</div><div>3. 不参与打包的书按单本价</div><div>4. 本页仅用于价格试算说明，不提供真实购买</div></div>',
 '</div>',
 '<div class="bottom"><div class="s">已选 <b id="bN">0</b> 本 / 预估金额 <b id="bT">¥0</b></div><button id="copyBtn">复制选书清单</button></div>',
 '<div class="modal hide" id="pv"><button class="x" id="pvX">×</button><button class="nav prev" id="pvP">‹</button><img id="pvImg" alt="预览图"><button class="nav next" id="pvN">›</button></div>',
@@ -2281,78 +2396,135 @@ const ADMIN_HTML = `<!doctype html>
     </div>
   </div>
 
-  <!-- 2026-12-19：书单管理（公开书单 /books/<token> 的后台配置） -->
+  <!-- 2026-12-19：书单管理（公开书单 /books/<token> 的后台配置）——3 个子 tab：书单条目 / 打包组管理 / 书单分享链接 -->
   <div id="tab-catalog" class="hide">
-    <div class="card">
-      <h2>书单分享链接 <span class="sub">发给读者的动态链接</span></h2>
-      <div class="sub">读者打开看公开书单（只读、价格试算，不提供购买）；停用/重置/删除后旧链接立即失效，无 token 不展示内容。</div>
-      <div class="row" style="margin-top:8px">
-        <input id="catLinkNote" placeholder="备注（给哪个群 / 哪次活动用）" style="flex:1">
-        <input id="catLinkExp" type="date" title="有效期（可选，留空=长期）">
-        <button class="btn sm" id="catLinkNew">生成新书单链接</button>
-      </div>
-      <div id="catLinks" style="margin-top:8px"><div class="sub">加载中…</div></div>
+    <div class="steps" id="catTabs" style="margin-bottom:8px">
+      <button type="button" data-ct="items" class="on">书单条目</button>
+      <button type="button" data-ct="bundles">打包组管理</button>
+      <button type="button" data-ct="links">书单分享链接</button>
     </div>
 
-    <div class="card">
-      <h2>书单条目（<span id="catCount">0</span>）</h2>
-      <div class="row" style="margin-top:8px">
-        <select id="catBookPick" multiple size="4" style="flex:1;min-height:76px"></select>
-        <button class="btn sm" id="catFromBooks">从书库添加所选</button>
+    <div id="catPaneItems">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;gap:6px">
+        <button class="btn sm" id="catFromBooks">从书库添加书籍</button>
+        <div class="row" style="gap:6px">
+          <button class="btn sm ghost" id="catNewItem" style="white-space:nowrap">+ 新建纯条目</button>
+          <button class="btn sm ghost" id="catView" style="white-space:nowrap">查看公开书单</button>
+        </div>
       </div>
-      <div class="row" style="margin-top:8px">
-        <button class="btn sm ghost" id="catNewItem">+ 新建纯书单条目（不关联书）</button>
-        <button class="btn sm ghost" id="catView">查看公开书单</button>
-      </div>
-      <div class="row" style="margin-top:8px" id="catBatchBar">
+      <div id="catBar" class="batchbar hide" style="margin-bottom:8px">
         <label class="chk" style="flex:0 0 auto"><input type="checkbox" id="catAll"> 全选</label>
-        <span class="sub" id="catSelN">已选 0 条</span>
-        <button class="btn sm ghost" id="catBatchOn">批量上架</button>
-        <button class="btn sm ghost" id="catBatchOff">批量下架</button>
-        <button class="btn sm ghost" id="catBatchDel" style="color:var(--bad)">批量删除</button>
+        <span class="sub" id="catSelN" style="flex:1">已选 0 条</span>
+        <button class="btn sm ghost" id="catBatchOn" style="white-space:nowrap">批量上架</button>
+        <button class="btn sm ghost" id="catBatchOff" style="white-space:nowrap">批量下架</button>
+        <button class="btn sm ghost" id="catBatchDel" style="color:var(--bad);white-space:nowrap">批量删除</button>
       </div>
-      <div id="catList" style="margin-top:8px"><div class="empty">加载中…</div></div>
+      <div id="catList"><div class="empty">加载中…</div></div>
     </div>
 
-    <div class="card">
-      <h2>打包组</h2>
-      <div class="sub">组内书全部勾选才按打包价；组内书在条目编辑里选「参与打包 + 打包组」（一本书只归一个组）。</div>
-      <div class="row" style="margin-top:8px">
-        <input id="bnName" placeholder="打包组名（如：古言精选包）">
-        <input id="bnPrice" type="number" step="0.01" min="0" placeholder="打包价" style="width:96px">
-        <button class="btn sm" id="bnAdd">新建打包组</button>
+    <div id="catPaneBundles" class="hide">
+      <div class="card">
+        <h2>打包组管理</h2>
+        <div class="sub">组内书全部勾选才按打包价；给书分配组在「书单条目 → 编辑」里选打包组（一本书只能归一个组）。</div>
+        <div class="row" style="margin-top:8px">
+          <input id="bnName" placeholder="组名" style="flex:1;min-width:0">
+          <input id="bnPrice" type="number" step="0.01" min="0" placeholder="打包价" style="width:96px">
+          <button class="btn sm" id="bnAdd">新建打包组</button>
+        </div>
+        <div id="bnList" style="margin-top:10px"></div>
       </div>
-      <div id="bnList" style="margin-top:8px"></div>
+    </div>
+
+    <div id="catPaneLinks" class="hide">
+      <div class="card">
+        <h2>书单分享链接</h2>
+        <div class="sub">发给读者的动态链接。停用 / 重置 / 删除后，旧链接立即失效（打开显示"书单链接已失效"）。</div>
+        <label class="flab">备注（给哪个群 / 哪次活动用）</label>
+        <input id="catLinkNote" placeholder="如：12月古言群">
+        <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:8px">
+          <input id="catLinkExp" type="date" title="有效期（可选，留空=长期）" style="width:150px">
+          <button class="btn sm" id="catLinkNew">生成新书单链接</button>
+        </div>
+        <div id="catLinks" style="margin-top:10px"><div class="sub">加载中…</div></div>
+      </div>
     </div>
   </div>
 
-  <!-- 书单条目编辑弹层 -->
-  <div id="catEditWrap" class="hide" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.45);z-index:60;display:flex;align-items:center;justify-content:center;padding:12px">
-    <div class="card" style="max-width:480px;width:100%;max-height:88vh;overflow:auto;margin:0">
-      <h2 id="catEditTitle">编辑书单条目</h2>
-      <input type="hidden" id="ceId">
-      <label class="flab">书名</label><input id="ceTitle" placeholder="展示书名">
-      <label class="flab">作者</label><input id="ceAuthor" placeholder="留空显示「待补充」">
-      <label class="flab">类型</label>
-      <select id="ceType"><option value="">待补充</option><option value="bg">bg</option><option value="bl">bl</option><option value="无cp">无cp</option></select>
-      <label class="flab">当前版本</label><input id="ceVer" placeholder="如：精版 / 完结版">
-      <div class="row" style="margin-top:6px">
-        <label class="chk" style="flex:0 0 auto"><input type="checkbox" id="ceFree"> 免费</label>
-        <span class="sub">单本价</span><input id="cePrice" type="number" step="0.01" min="0" style="width:96px">
+  <!-- 书单条目编辑弹层：基础信息 / 价格与打包 / 图片与备注 / 展示设置；底部保存/取消固定 -->
+  <div id="catEditWrap" class="hide" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.45);z-index:60;display:flex;align-items:center;justify-content:center;padding:10px">
+    <div class="card" style="max-width:480px;width:100%;max-height:92vh;display:flex;flex-direction:column;margin:0;padding:0;overflow:hidden">
+      <div style="padding:10px 14px;border-bottom:1px solid var(--line)"><h2 style="margin:0" id="catEditTitle">编辑书单条目</h2></div>
+      <div style="overflow:auto;padding:8px 14px;flex:1" id="ceBody">
+        <input type="hidden" id="ceId">
+        <div class="sub" style="font-weight:700;margin:6px 0 2px">基础信息</div>
+        <label class="flab">书名</label><input id="ceTitle" placeholder="展示书名">
+        <label class="flab">作者</label><input id="ceAuthor" placeholder="留空显示「待补充」">
+        <div class="row" style="gap:8px;margin-top:6px">
+          <div style="flex:1"><label class="flab">类型</label>
+            <select id="ceType"><option value="">待补充</option><option value="bg">bg</option><option value="bl">bl</option><option value="无cp">无cp</option></select></div>
+          <div style="flex:1"><label class="flab">当前版本</label><input id="ceVer" placeholder="如：精版"></div>
+        </div>
+
+        <div class="sub" style="font-weight:700;margin:10px 0 2px">价格与打包</div>
+        <div class="row" style="gap:12px;align-items:center">
+          <label class="chk" style="flex:0 0 auto"><input type="radio" name="cePayMode" id="ceFree" value="free"> 免费</label>
+          <label class="chk" style="flex:0 0 auto"><input type="radio" name="cePayMode" id="cePaid" value="paid"> 付费</label>
+        </div>
+        <div id="cePriceRow" class="hide" style="margin-top:6px">
+          <div class="row" style="gap:8px">
+            <div style="flex:1"><label class="flab">单本价（元）</label><input id="cePrice" type="number" step="0.01" min="0"></div>
+            <div style="flex:1"><label class="flab">上新价/活动价（可选）</label><input id="cePromo" type="number" step="0.01" min="0" placeholder="留空 = 无"></div>
+          </div>
+        </div>
+        <label class="flab">打包组</label>
+        <select id="ceBundleId"></select>
+        <div class="sub" id="ceNoBundleHint" style="display:none">还没有打包组：先去「打包组管理」新建，再回来选</div>
+
+        <div class="sub" style="font-weight:700;margin:10px 0 2px">图片与备注</div>
+        <label class="flab">封面（默认自动提取母本封面；也可上传替换）</label>
+        <div class="row" style="gap:8px;align-items:flex-start">
+          <img id="ceCoverImg" alt="" style="width:44px;height:60px;object-fit:cover;border-radius:4px;background:#eee;display:none">
+          <div id="ceCoverNone" class="sub" style="width:44px;height:60px;display:flex;align-items:center;justify-content:center;text-align:center;background:#f2f0ea;border-radius:4px;font-size:10px">暂无封面</div>
+          <div style="flex:1;min-width:0">
+            <div class="row" style="gap:6px;flex-wrap:wrap">
+              <button type="button" class="mini" id="ceCoverUp" style="white-space:nowrap">上传封面</button>
+              <button type="button" class="mini" id="ceExtract" style="white-space:nowrap">从母本重新提取</button>
+              <button type="button" class="mini" id="ceCoverClr" style="white-space:nowrap" style="color:var(--bad)">清除封面</button>
+            </div>
+            <div class="sub" id="ceExtractHint" style="margin-top:4px"></div>
+          </div>
+        </div>
+        <input type="file" id="ceCoverFile" accept="image/*" style="display:none">
+        <label class="flab" style="margin-top:8px">预览图（可多张，公开页点开左右滑动）</label>
+        <div id="cePvGrid" class="row" style="gap:6px;flex-wrap:wrap;margin-top:4px"></div>
+        <div class="row" style="margin-top:6px">
+          <button type="button" class="mini" id="cePvUp" style="white-space:nowrap">上传预览图</button>
+          <input type="file" id="cePvFile" accept="image/*" multiple style="display:none">
+        </div>
+        <label class="flab">备注</label><input id="ceNote" placeholder="如：上新 / 仅单购 / 参与打包">
+
+        <div class="sub" style="font-weight:700;margin:10px 0 2px">展示设置</div>
+        <label class="chk"><input type="checkbox" id="ceActive"> 上架展示（公开书单可见）</label>
       </div>
-      <label class="flab">上新价 / 活动价（可选，有则展示）</label><input id="cePromo" type="number" step="0.01" min="0" placeholder="留空 = 无">
-      <div class="row" style="margin-top:6px">
-        <label class="chk" style="flex:0 0 auto"><input type="checkbox" id="ceBundle"> 参与打包</label>
-        <select id="ceBundleId" style="flex:1"></select>
-      </div>
-      <label class="flab">备注</label><input id="ceNote" placeholder="如：上新 / 仅单购 / 参与打包">
-      <label class="flab">封面图 URL</label><input id="ceCover" placeholder="留空 = 暂无封面">
-      <label class="flab">预览图 URL（每行一个，可多张）</label><textarea id="cePv" rows="3"></textarea>
-      <label class="chk" style="margin-top:6px"><input type="checkbox" id="ceActive"> 上架展示</label>
-      <div class="row" style="margin-top:10px">
+      <div style="padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8px;align-items:center">
         <button class="btn sm" id="ceSave">保存</button>
         <button class="btn sm ghost" id="ceCancel">取消</button>
         <span class="sub" id="ceErr"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 从书库添加书籍（搜索 / 多选） -->
+  <div id="catPickWrap" class="hide" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.45);z-index:61;display:flex;align-items:center;justify-content:center;padding:10px">
+    <div class="card" style="max-width:420px;width:100%;max-height:86vh;display:flex;flex-direction:column;margin:0;padding:0;overflow:hidden">
+      <div style="padding:10px 14px;border-bottom:1px solid var(--line)"><h2 style="margin:0">从书库添加书籍</h2></div>
+      <div style="padding:8px 14px;overflow:auto;flex:1">
+        <input id="catPickQ" placeholder="搜索书名…">
+        <div id="catPickList" style="margin-top:8px"></div>
+      </div>
+      <div style="padding:10px 14px;border-top:1px solid var(--line);display:flex;gap:8px">
+        <button class="btn sm" id="catPickAdd">添加所选</button>
+        <button class="btn sm ghost" id="catPickCancel">取消</button>
       </div>
     </div>
   </div>
@@ -3018,6 +3190,8 @@ function switchTab(which){
     PANES[k].forEach(function(pane){ $("tab-" + pane).classList.add("hide"); });
   });
   (PANES[which] || []).forEach(function(pane){ $("tab-" + pane).classList.remove("hide"); });
+  /* 2026-12-19：书单管理是全站级配置，不带「当前书」条 */
+  if ($("bookBar")) $("bookBar").classList.toggle("hide", which === "catalog");
   var t = TITLES[which] || ["", ""];
   $("pageTitle").textContent = t[0];
   $("pageSub").textContent = t[1];
@@ -6199,8 +6373,8 @@ function fillGaps(d) {
   });
 }
 
-/* ---------- 2026-12-19：书单管理（管理端） ---------- */
-var CAT = { items: [], bundles: [], links: [], books: [] };
+/* ---------- 2026-12-19：书单管理（管理端）：3 子 tab（条目/打包组/分享链接） ---------- */
+var CAT = { items: [], bundles: [], links: [], books: [], pv: [], cover: "", itemId: null, bookId: null, tab: "items" };
 
 function catLoad() {
   api("/api/admin/catalog").then(function (r) {
@@ -6211,23 +6385,27 @@ function catLoad() {
     catRenderAll();
   }, function () { if ($("catList")) $("catList").innerHTML = '<div class="empty">加载失败，点刷新重试</div>'; });
 }
+function catTab(t) {
+  CAT.tab = t;
+  ["items", "bundles", "links"].forEach(function (k) {
+    var pane = $("catPane" + k.charAt(0).toUpperCase() + k.slice(1));
+    if (pane) pane.classList.toggle("hide", k !== t);
+  });
+  if ($("catTabs")) Array.prototype.forEach.call($("catTabs").querySelectorAll("button"), function (x) {
+    x.classList.toggle("on", x.getAttribute("data-ct") === t);
+  });
+}
 function catSelIds() {
   return Array.prototype.map.call(document.querySelectorAll("#catList .catck:checked"),
     function (c) { return Number(c.getAttribute("data-id")); });
 }
 function catSelCount() {
   var n = catSelIds().length;
+  if ($("catBar")) $("catBar").classList.toggle("hide", n === 0);
   if ($("catSelN")) $("catSelN").textContent = "已选 " + n + " 条";
 }
-function catRenderAll() { catRenderLinks(); catRenderItems(); catRenderBundles(); catBooksFill(); }
-function catBooksFill() {
-  var el = $("catBookPick"); if (!el) return;
-  var used = {}; CAT.items.forEach(function (it) { if (it.book_id) used[Number(it.book_id)] = 1; });
-  el.innerHTML = CAT.books.map(function (b) {
-    return '<option value="' + b.id + '"' + (used[b.id] ? " disabled" : "") + '>' +
-      esc(b.title) + (used[b.id] ? "（已在书单）" : "") + '</option>';
-  }).join("") || '<option disabled>还没有书</option>';
-}
+function catRenderAll() { catRenderLinks(); catRenderItems(); catRenderBundles(); }
+
 function catRenderLinks() {
   var box = $("catLinks"); if (!box) return;
   if (!CAT.links.length) { box.innerHTML = '<div class="sub">还没有书单链接。填备注后点「生成新书单链接」。</div>'; return; }
@@ -6235,64 +6413,100 @@ function catRenderLinks() {
     var st = l.expired ? '<span class="tag bad">已过期</span>'
       : (l.status === "active" ? '<span class="tag on">有效</span>' : '<span class="tag off">已停用</span>');
     var exp = l.expires_at ? ("有效期至 " + l.expires_at + " (UTC)") : "长期有效";
-    return '<div class="cr"><div class="cr-top"><b>' + esc(l.note || "未备注") + '</b> ' + st +
+    return '<div class="cr" style="padding:8px 10px"><div class="cr-top"><b>' + esc(l.note || "未备注") + '</b> ' + st +
       '<span class="sub">访问 ' + l.hits + ' 次 · ' + exp + '</span></div>' +
-      '<div class="cr-bot" style="flex-wrap:wrap;gap:6px">' +
-      '<code style="font-size:11px;word-break:break-all;flex:1">' + esc(l.url) + '</code>' +
-      '<button class="mini" data-lcopy="' + esc(l.url) + '">复制链接</button>' +
-      '<button class="mini" data-ltog="' + l.id + '" data-lst="' + l.status + '">' + (l.status === "active" ? "停用" : "启用") + '</button>' +
-      '<button class="mini" data-lreset="' + l.id + '" title="重置后旧 token 立即失效">重置</button>' +
-      '<button class="mini bad" data-ldel="' + l.id + '">删除</button>' +
+      '<div class="row" style="gap:6px;margin-top:6px">' +
+      '<input readonly value="' + esc(l.url) + '" onclick="this.select()" style="flex:1;min-width:0;font-size:11px;padding:5px 6px">' +
+      '<button class="mini" data-lcopy="' + esc(l.url) + '" style="white-space:nowrap">复制</button>' +
+      '</div>' +
+      '<div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap">' +
+      '<button class="mini" data-ltog="' + l.id + '" data-lst="' + l.status + '" style="white-space:nowrap">' + (l.status === "active" ? "停用" : "启用") + '</button>' +
+      '<button class="mini" data-lreset="' + l.id + '" title="重置后旧 token 立即失效" style="white-space:nowrap">重置</button>' +
+      '<button class="mini bad" data-ldel="' + l.id + '" style="white-space:nowrap">删除</button>' +
       '</div></div>';
   }).join("");
 }
+
 function catRenderItems() {
   var box = $("catList"); if (!box) return;
-  $("catCount").textContent = CAT.items.length;
-  if (!CAT.items.length) { box.innerHTML = '<div class="empty">还没有书单条目：从上面书库选书添加，或新建纯条目。</div>'; return; }
+  if (!CAT.items.length) {
+    box.innerHTML = '<div class="empty">还没有书单条目：点「从书库添加书籍」或「+ 新建纯条目」。</div>';
+    catSelCount(); return;
+  }
   var bn = {}; CAT.bundles.forEach(function (b) { bn[b.id] = b; });
   box.innerHTML = CAT.items.map(function (it) {
-    var cov = it.cover_url
-      ? '<img src="' + esc(it.cover_url) + '" style="width:26px;height:36px;object-fit:cover;border-radius:3px" alt="">'
-      : '<span class="sub" style="font-size:10px;width:26px;text-align:center">无封面</span>';
-    var pr = it.is_free ? '<span class="tag free">免费</span>'
-      : ('<span class="tag">¥' + (it.promo_price != null ? it.promo_price : it.price) + '</span>');
-    var bun = (it.in_bundle && it.bundle_id && bn[it.bundle_id])
-      ? '<span class="tag on">' + esc(bn[it.bundle_id].name) + '</span>' : '<span class="tag off">不打包</span>';
-    return '<div class="cr"><div class="cr-top">' +
-      '<input type="checkbox" class="catck" data-id="' + it.id + '">' + cov +
-      '<b>' + esc(it.title) + '</b> ' + (it.active ? '<span class="tag on">上架</span>' : '<span class="tag off">下架</span>') +
-      pr + bun + '<span class="sub">' + esc([it.author || "待补充", it.ctype || "待补充", it.ver || "待补充"].join(" · ")) + '</span></div>' +
-      '<div class="cr-bot">' +
-      '<button class="mini" data-ce="' + it.id + '">编辑</button>' +
-      '<button class="mini" data-cup="' + it.id + '">上移</button>' +
-      '<button class="mini" data-cdn="' + it.id + '">下移</button>' +
-      '<button class="mini bad" data-cdel="' + it.id + '">删除</button>' +
+    var cover = it.cover_url
+      ? '<img src="' + esc(it.cover_url) + '" style="width:42px;height:56px;object-fit:cover;border-radius:4px;flex:none;background:#eee" alt="">'
+      : '<div style="width:42px;height:56px;border-radius:4px;background:#f2f0ea;color:#aaa;font-size:9px;display:flex;align-items:center;justify-content:center;flex:none">无封面</div>';
+    var tags = (it.active ? '<span class="tag on">上架</span>' : '<span class="tag off">下架</span>')
+      + (it.is_free ? '<span class="tag free">免费</span>' : '<span class="tag">¥' + (it.promo_price != null ? it.promo_price : it.price) + '</span>')
+      + ((it.in_bundle && it.bundle_id && bn[it.bundle_id]) ? '<span class="tag on">' + esc(bn[it.bundle_id].name) + '</span>'
+        : (it.is_free ? '' : '<span class="tag off">不打包</span>'));
+    return '<div class="cr" style="padding:8px 10px">' +
+      '<div class="cr-top" style="gap:8px;align-items:flex-start">' +
+        '<input type="checkbox" class="catck" data-id="' + it.id + '" style="margin-top:20px;flex:none">' + cover +
+        '<div style="flex:1;min-width:0">' +
+          '<div style="font-weight:700;font-size:14px;word-break:break-all">' + esc(it.title) + '</div>' +
+          '<div class="row" style="gap:4px;flex-wrap:wrap;margin-top:3px">' + tags + '</div>' +
+          '<div class="sub" style="margin-top:3px">' + esc([it.author || "待补充", it.ctype || "待补充", it.ver || "待补充"].join(" · ")) + '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="cr-bot" style="margin-top:6px">' +
+        '<button class="mini" data-ce="' + it.id + '">编辑</button>' +
+        '<button class="mini bad" data-cdel="' + it.id + '">删除</button>' +
+        '<span style="flex:1"></span>' +
+        '<button class="mini" data-cup="' + it.id + '" title="上移">↑</button>' +
+        '<button class="mini" data-cdn="' + it.id + '" title="下移">↓</button>' +
       '</div></div>';
   }).join("");
+  if ($("catAll")) $("catAll").checked = false;
   catSelCount();
 }
+
 function catRenderBundles() {
   var box = $("bnList"); if (!box) return;
-  if (!CAT.bundles.length) { box.innerHTML = '<div class="sub">还没有打包组。</div>'; return; }
+  if (!CAT.bundles.length) {
+    box.innerHTML = '<div class="empty">还没有打包组：上面填组名和打包价新建一个，再去「书单条目」里给书分配。</div>';
+    return;
+  }
   box.innerHTML = CAT.bundles.map(function (b) {
     var books = CAT.items.filter(function (it) { return it.bundle_id === b.id; }).map(function (it) { return it.title; });
-    return '<div class="cr"><div class="cr-top"><b>' + esc(b.name) + '</b> ' +
+    return '<div class="cr" style="padding:8px 10px"><div class="cr-top"><b>' + esc(b.name) + '</b> ' +
       (b.active ? '<span class="tag on">启用</span>' : '<span class="tag off">停用</span>') +
-      '<span class="tag">打包价 ¥' + b.price + '</span><span class="sub">含 ' + books.length + ' 本：' +
-      esc(books.join("、") || "（还没分配书）") + '</span></div>' +
-      '<div class="cr-bot">' +
-      '<button class="mini" data-bnedit="' + b.id + '">改名/改价</button>' +
+      '<span class="tag">打包价 ¥' + b.price + '</span></div>' +
+      '<div class="sub" style="margin-top:3px">包含 ' + books.length + ' 本：' + esc(books.join("、") || "（还没分配书——去书单条目编辑里选这个组）") + '</div>' +
+      '<div class="cr-bot" style="margin-top:6px">' +
+      '<button class="mini" data-bnedit="' + b.id + '">编辑</button>' +
       '<button class="mini" data-bntog="' + b.id + '">' + (b.active ? "停用" : "启用") + '</button>' +
       '<button class="mini bad" data-bndel="' + b.id + '">删除</button>' +
       '</div></div>';
   }).join("");
 }
+
 function catFillBundleSel() {
   var sel = $("ceBundleId"); if (!sel) return;
-  sel.innerHTML = '<option value="">（不选）</option>' + CAT.bundles.map(function (b) {
-    return '<option value="' + b.id + '">' + esc(b.name) + '（¥' + b.price + '）</option>';
+  sel.innerHTML = '<option value="">不参与打包</option>' + CAT.bundles.map(function (b) {
+    return '<option value="' + b.id + '">' + esc(b.name) + '（打包价 ¥' + b.price + '）</option>';
   }).join("");
+  if ($("ceNoBundleHint")) $("ceNoBundleHint").style.display = CAT.bundles.length ? "none" : "";
+}
+function catPayMode() {
+  var paid = $("cePaid") && $("cePaid").checked;
+  if ($("cePriceRow")) $("cePriceRow").classList.toggle("hide", !paid);
+}
+function catCoverShow() {
+  var u = CAT.cover || "";
+  if ($("ceCoverImg")) { $("ceCoverImg").style.display = u ? "" : "none"; if (u) $("ceCoverImg").src = u; }
+  if ($("ceCoverNone")) $("ceCoverNone").style.display = u ? "none" : "";
+}
+function catPvRender() {
+  var g = $("cePvGrid"); if (!g) return;
+  g.innerHTML = (CAT.pv || []).map(function (u, i) {
+    return '<span style="position:relative;display:inline-block"><img src="' + esc(u) +
+      '" style="width:54px;height:54px;object-fit:cover;border-radius:4px">' +
+      '<button type="button" class="mini bad" data-pvdel="' + i +
+      '" style="position:absolute;top:-7px;right:-7px;padding:0 5px;line-height:16px;border-radius:9px">×</button></span>';
+  }).join("") || '<span class="sub">还没有预览图</span>';
 }
 function catOpenEdit(it) {
   catFillBundleSel();
@@ -6302,31 +6516,86 @@ function catOpenEdit(it) {
   $("ceAuthor").value = it ? (it.author || "") : "";
   $("ceType").value = it ? (it.ctype || "") : "";
   $("ceVer").value = it ? (it.ver || "") : "";
-  $("ceFree").checked = it ? !!it.is_free : false;
+  var free = it ? !!it.is_free : false;
+  $("ceFree").checked = free; $("cePaid").checked = !free;
   $("cePrice").value = it ? (it.price || 0) : "";
   $("cePromo").value = (it && it.promo_price != null) ? it.promo_price : "";
-  $("ceBundle").checked = it ? !!it.in_bundle : false;
   $("ceBundleId").value = (it && it.bundle_id) ? String(it.bundle_id) : "";
   $("ceNote").value = it ? (it.note || "") : "";
-  $("ceCover").value = it ? (it.cover_url || "") : "";
-  $("cePv").value = it ? (it.previews || []).join(String.fromCharCode(10)) : "";
   $("ceActive").checked = it ? !!it.active : true;
+  CAT.cover = it ? (it.cover_url || "") : "";
+  CAT.pv = it ? (it.previews || []).slice() : [];
+  CAT.itemId = it ? it.id : null;
+  CAT.bookId = it ? it.book_id : null;
+  if ($("ceExtract")) $("ceExtract").style.display = (CAT.itemId && CAT.bookId) ? "" : "none";
+  if ($("ceExtractHint")) $("ceExtractHint").textContent = (CAT.itemId && CAT.bookId) ? "" : "保存后会自动从母本提取封面";
   $("ceErr").textContent = "";
+  catPayMode(); catCoverShow(); catPvRender();
   $("catEditWrap").classList.remove("hide");
 }
+function catUploadFile(file, cb) {
+  var fr = new FileReader();
+  fr.onload = function () {
+    api("/api/admin/catalog/upload", { method: "POST", body: { data: fr.result } }).then(function (r) {
+      var d = r.data || {};
+      if (!d.ok) { toast(d.error || "上传失败", "err"); return; }
+      cb(d.url);
+    }, function () { toast("上传失败（网络）", "err"); });
+  };
+  fr.readAsDataURL(file);
+}
+
 if ($("catEditWrap")) $("catEditWrap").onclick = function (e) { if (e.target === this) this.classList.add("hide"); };
 if ($("ceCancel")) $("ceCancel").onclick = function () { $("catEditWrap").classList.add("hide"); };
+["ceFree", "cePaid"].forEach(function (id) { var el = $(id); if (el) el.addEventListener("change", catPayMode); });
+if ($("ceCoverUp") && $("ceCoverFile")) {
+  $("ceCoverUp").onclick = function () { $("ceCoverFile").click(); };
+  $("ceCoverFile").onchange = function () {
+    var f = this.files && this.files[0]; if (!f) return;
+    var self = this;
+    catUploadFile(f, function (u) { CAT.cover = u; catCoverShow(); toast("封面已上传", "ok"); self.value = ""; });
+  };
+}
+if ($("ceCoverClr")) $("ceCoverClr").onclick = function () { CAT.cover = ""; catCoverShow(); };
+if ($("cePvUp") && $("cePvFile")) {
+  $("cePvUp").onclick = function () { $("cePvFile").click(); };
+  $("cePvFile").onchange = function () {
+    var files = Array.prototype.slice.call(this.files || []);
+    var self = this;
+    if (!files.length) return;
+    (function next(i) {
+      if (i >= files.length) { self.value = ""; return; }
+      catUploadFile(files[i], function (u) { CAT.pv.push(u); catPvRender(); next(i + 1); });
+    })(0);
+  };
+}
+if ($("cePvGrid")) $("cePvGrid").onclick = function (e) {
+  var t = e.target;
+  if (t && t.hasAttribute && t.hasAttribute("data-pvdel")) {
+    CAT.pv.splice(Number(t.getAttribute("data-pvdel")), 1); catPvRender();
+  }
+};
+if ($("ceExtract")) $("ceExtract").onclick = function () {
+  if (!CAT.itemId || !CAT.bookId) { toast("保存后会自动从母本提取封面", "ok"); return; }
+  api("/api/admin/catalog/items/" + CAT.itemId + "/cover", { method: "POST" }).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "提取失败", "err"); return; }
+    CAT.cover = d.cover_url; catCoverShow(); toast("已从母本提取封面", "ok");
+  });
+};
 if ($("ceSave")) $("ceSave").onclick = function () {
   var id = $("ceId").value;
+  var paid = $("cePaid").checked;
+  var bundleId = $("ceBundleId").value ? Number($("ceBundleId").value) : null;
   var body = {
     title: $("ceTitle").value.trim(), author: $("ceAuthor").value.trim(),
     ctype: $("ceType").value, ver: $("ceVer").value.trim(),
-    is_free: $("ceFree").checked ? 1 : 0, price: Number($("cePrice").value || 0),
-    promo_price: $("cePromo").value === "" ? null : Number($("cePromo").value),
-    in_bundle: $("ceBundle").checked ? 1 : 0,
-    bundle_id: $("ceBundleId").value ? Number($("ceBundleId").value) : null,
-    note: $("ceNote").value.trim(), cover_url: $("ceCover").value.trim(),
-    previews: $("cePv").value, active: $("ceActive").checked ? 1 : 0
+    is_free: paid ? 0 : 1,
+    price: paid ? Number($("cePrice").value || 0) : 0,
+    promo_price: paid && $("cePromo").value !== "" ? Number($("cePromo").value) : null,
+    in_bundle: bundleId ? 1 : 0, bundle_id: bundleId,
+    note: $("ceNote").value.trim(), cover_url: CAT.cover || "",
+    previews: CAT.pv || [], active: $("ceActive").checked ? 1 : 0
   };
   if (!body.title) { toast("书名不能为空", "err"); return; }
   var rq = id ? api("/api/admin/catalog/items/" + id, { method: "PATCH", body: body })
@@ -6338,6 +6607,40 @@ if ($("ceSave")) $("ceSave").onclick = function () {
     toast("已保存", "ok");
     catLoad();
   }, function () { toast("网络异常，保存失败", "err"); });
+};
+
+/* 从书库添加书籍弹窗 */
+function catPickRender() {
+  var q = (($("catPickQ") || {}).value || "").trim().toLowerCase();
+  var used = {}; CAT.items.forEach(function (it) { if (it.book_id) used[Number(it.book_id)] = 1; });
+  var list = CAT.books.filter(function (b) {
+    return !used[b.id] && (!q || String(b.title).toLowerCase().indexOf(q) >= 0);
+  });
+  if ($("catPickList")) $("catPickList").innerHTML = list.length ? list.map(function (b) {
+    return '<label class="chk" style="display:block;margin:5px 0"><input type="checkbox" class="catpick" value="' +
+      b.id + '"> ' + esc(b.title) + '</label>';
+  }).join("") : '<div class="empty">没有可添加的书（都已加入书单，或搜索无结果）</div>';
+}
+if ($("catFromBooks")) $("catFromBooks").onclick = function () {
+  if ($("catPickQ")) $("catPickQ").value = "";
+  catPickRender();
+  $("catPickWrap").classList.remove("hide");
+};
+if ($("catPickQ")) $("catPickQ").oninput = catPickRender;
+if ($("catPickCancel")) $("catPickCancel").onclick = function () { $("catPickWrap").classList.add("hide"); };
+if ($("catPickWrap")) $("catPickWrap").onclick = function (e) { if (e.target === this) this.classList.add("hide"); };
+if ($("catPickAdd")) $("catPickAdd").onclick = function () {
+  var ids = Array.prototype.map.call(document.querySelectorAll("#catPickList .catpick:checked"),
+    function (c) { return Number(c.value); });
+  if (!ids.length) { toast("先勾选要添加的书", "err"); return; }
+  api("/api/admin/catalog/from-books", { method: "POST", body: { book_ids: ids } }).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "添加失败", "err"); return; }
+    toast("已添加 " + (d.added || []).length + " 本" +
+      ((d.skipped || []).length ? "，跳过 " + d.skipped.length + " 本（" + d.skipped.map(function (x) { return x.why || ""; }).join("、") + "）" : ""), "ok");
+    $("catPickWrap").classList.add("hide");
+    catLoad();
+  }, function () { toast("网络异常", "err"); });
 };
 
 if ($("catLinkNew")) $("catLinkNew").onclick = function () {
@@ -6352,23 +6655,10 @@ if ($("catLinkNew")) $("catLinkNew").onclick = function () {
     catLoad();
   }, function () { toast("网络异常", "err"); });
 };
-if ($("catFromBooks")) $("catFromBooks").onclick = function () {
-  var sel = $("catBookPick");
-  var ids = Array.prototype.filter.call(sel.options, function (o) { return o.selected; })
-    .map(function (o) { return Number(o.value); }).filter(Boolean);
-  if (!ids.length) { toast("先在上面的列表里选书", "err"); return; }
-  api("/api/admin/catalog/from-books", { method: "POST", body: { book_ids: ids } }).then(function (r) {
-    var d = r.data || {};
-    if (!d.ok) { toast(d.error || "添加失败", "err"); return; }
-    toast("已添加 " + (d.added || []).length + " 本" +
-      ((d.skipped || []).length ? "，跳过 " + d.skipped.length + " 本（" + d.skipped.map(function (x) { return x.why || ""; }).join("、") + "）" : ""), "ok");
-    catLoad();
-  }, function () { toast("网络异常", "err"); });
-};
 if ($("catNewItem")) $("catNewItem").onclick = function () { catOpenEdit(null); };
 if ($("catView")) $("catView").onclick = function () {
   var ok = (CAT.links || []).filter(function (l) { return l.status === "active" && !l.expired; })[0];
-  if (!ok) { toast("还没有有效的书单链接，先在上面生成一个", "err"); return; }
+  if (!ok) { toast("还没有有效的书单链接，先去「书单分享链接」生成一个", "err"); return; }
   window.open(ok.url, "_blank");
 };
 if ($("catBatchOn")) $("catBatchOn").onclick = function () {
@@ -6402,6 +6692,15 @@ if ($("bnAdd")) $("bnAdd").onclick = function () {
     catLoad();
   });
 };
+if ($("catTabs")) $("catTabs").onclick = function (e) {
+  var b = e.target.closest ? e.target.closest("button[data-ct]") : null; if (!b) return;
+  catTab(b.getAttribute("data-ct"));
+};
+if ($("catAll")) $("catAll").onchange = function () {
+  var on = this.checked;
+  Array.prototype.forEach.call(document.querySelectorAll("#catList .catck"), function (c) { c.checked = on; });
+  catSelCount();
+};
 if ($("catList")) $("catList").onchange = function (e) {
   if (e.target && e.target.classList && e.target.classList.contains("catck")) catSelCount();
 };
@@ -6412,21 +6711,24 @@ if ($("tab-catalog")) $("tab-catalog").onclick = function (e) {
   if (t.hasAttribute("data-ltog")) {
     var st = A("data-lst") === "active" ? "disabled" : "active";
     api("/api/admin/catalog/links/" + A("data-ltog"), { method: "PATCH", body: { status: st } }).then(function (r) {
-      toast((r.data || {}).ok ? (st === "active" ? "已启用" : "已停用") : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
+      var ok = (r.data || {}).ok;
+      toast(ok ? (st === "active" ? "已启用（旧链接恢复可用）" : "已停用（旧链接立即失效）") : "操作失败", ok ? "ok" : "err");
+      catLoad();
     });
     return;
   }
   if (t.hasAttribute("data-lreset")) {
-    if (!confirm("重置后旧链接立即失效，确定？")) return;
+    if (!confirm("重置后旧链接立即失效，需要把新链接重新发给读者。确定？")) return;
     api("/api/admin/catalog/links/" + A("data-lreset") + "/reset", { method: "POST" }).then(function (r) {
-      toast((r.data || {}).ok ? "已重置（旧链接已失效）" : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
+      var ok = (r.data || {}).ok;
+      toast(ok ? "已重置：旧链接已失效，请复制新链接" : "操作失败", ok ? "ok" : "err"); catLoad();
     });
     return;
   }
   if (t.hasAttribute("data-ldel")) {
-    if (!confirm("删除这条书单链接？（旧链接立即失效）")) return;
+    if (!confirm("删除这条书单链接？旧链接立即失效。")) return;
     api("/api/admin/catalog/links/" + A("data-ldel"), { method: "DELETE" }).then(function (r) {
-      toast((r.data || {}).ok ? "已删除" : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
+      toast((r.data || {}).ok ? "已删除（旧链接立即失效）" : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
     });
     return;
   }
@@ -6435,7 +6737,7 @@ if ($("tab-catalog")) $("tab-catalog").onclick = function (e) {
     if (it) catOpenEdit(it); return;
   }
   if (t.hasAttribute("data-cdel")) {
-    if (!confirm("删除这条书单条目？")) return;
+    if (!confirm("删除这条书单条目？（不影响书库/已发内容）")) return;
     api("/api/admin/catalog/items/" + A("data-cdel"), { method: "DELETE" }).then(function (r) {
       toast((r.data || {}).ok ? "已删除" : "失败", (r.data || {}).ok ? "ok" : "err"); catLoad();
     });
@@ -10624,7 +10926,49 @@ export default {
              Number(mx.m || 0) + 1]);
           const row = rowsToObjs(await sql(env,
             "SELECT * FROM catalog_items WHERE admin_id=? ORDER BY id DESC LIMIT 1", [adminId]))[0];
+          if (bid && row && !row.cover_url) {
+            try {
+              const u = await ensureBookCover(env, adminId, bid);
+              if (u) { row.cover_url = u; await sql(env, "UPDATE catalog_items SET cover_url=? WHERE id=?", [u, row.id]); }
+            } catch (_) { /* 提取失败不影响添加 */ }
+          }
           return j({ ok: true, item: catOut(row) }, 200, origin);
+        }
+
+        /* 上传封面/预览图（base64 dataURL → R2 covers/p-<hex> → /c/<name>） */
+        if (p === "/api/admin/catalog/upload" && req.method === "POST") {
+          await ensureCatalog(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const data = String(b.data || "");
+          const m = data.match(/^data:image\/(jpe?g|png|webp|gif);base64,(.+)$/i);
+          if (!m) return j({ ok: false, error: "只支持 jpg/png/webp/gif 图片" }, 400, origin);
+          let bin;
+          try { bin = Uint8Array.from(atob(m[2]), (c) => c.charCodeAt(0)); }
+          catch (_) { return j({ ok: false, error: "图片内容解析失败" }, 400, origin); }
+          if (bin.length > 3 * 1024 * 1024) return j({ ok: false, error: "图片太大（限 3MB）" }, 413, origin);
+          let ext = m[1].toLowerCase(); if (ext === "jpg") ext = "jpeg";
+          const name = "p-" + catRandHex(10);
+          await env.BUCKET.put("covers/" + name, bin,
+            { httpMetadata: { contentType: "image/" + ext } });
+          return j({ ok: true, url: `${env.PUBLIC_BASE}/c/${name}` }, 200, origin);
+        }
+
+        /* 重新从母本提取封面（清掉缓存再提） */
+        if (p.startsWith("/api/admin/catalog/items/") && p.endsWith("/cover") && req.method === "POST") {
+          await ensureCatalog(env);
+          const id = Number(p.split("/")[5] || 0);
+          const row = rowsToObjs(await sql(env,
+            "SELECT * FROM catalog_items WHERE id=? AND admin_id=?", [id, adminId]))[0];
+          if (!row) return j({ ok: false, error: "条目不存在" }, 404, origin);
+          if (!row.book_id) return j({ ok: false, error: "这条没有关联书，不能自动提取封面" }, 400, origin);
+          try { await env.BUCKET.delete("covers/book-" + row.book_id); } catch (_) { /* 没缓存 */ }
+          const u = await ensureBookCover(env, adminId, Number(row.book_id));
+          if (!u) return j({ ok: false, error: "母本里没找到封面图（可用上传方式）" }, 200, origin);
+          await sql(env,
+            "UPDATE catalog_items SET cover_url=?, updated_at=datetime('now') WHERE id=? AND admin_id=?",
+            [u, id, adminId]);
+          return j({ ok: true, cover_url: u }, 200, origin);
         }
 
         /* 从现有 books 多选加入书单（已在的跳过并返回） */
@@ -10651,6 +10995,14 @@ export default {
                VALUES(?,?,?,'','','',0,0,NULL,0,NULL,'','','[]',0,?,datetime('now'),datetime('now'))`,
               [adminId, id, String(bk.title || ""), sort]);
             added.push({ id, title: bk.title });
+            try {
+              const u = await ensureBookCover(env, adminId, id);
+              if (u) {
+                const nr = rowsToObjs(await sql(env,
+                  "SELECT id FROM catalog_items WHERE admin_id=? AND book_id=?", [adminId, id]))[0];
+                if (nr) await sql(env, "UPDATE catalog_items SET cover_url=? WHERE id=?", [u, nr.id]);
+              }
+            } catch (_) { /* 封面提取失败不影响添加 */ }
           }
           return j({ ok: true, added, skipped }, 200, origin);
         }
@@ -10699,6 +11051,12 @@ export default {
           try { b = await req.json(); } catch (_) { /* 空 body */ }
           const f = catApply(catOut(row), b);
           await catSaveItem(env, adminId, id, f);
+          if (!f.cover_url && row.book_id) {
+            try {
+              const u = await ensureBookCover(env, adminId, Number(row.book_id));
+              if (u) await sql(env, "UPDATE catalog_items SET cover_url=? WHERE id=?", [u, id]);
+            } catch (_) { /* 忽略 */ }
+          }
           const out = rowsToObjs(await sql(env, "SELECT * FROM catalog_items WHERE id=?", [id]))[0];
           return j({ ok: true, item: catOut(out) }, 200, origin);
         }
@@ -12994,6 +13352,18 @@ export default {
         const bundles = rowsToObjs(await sql(env,
           "SELECT * FROM bundle_groups WHERE admin_id=? AND active=1 ORDER BY sort, id", [aid])).map(catBundleOut);
         return new Response(JSON.stringify({ ok: true, items, bundles }), { status: 200, headers: ph });
+      }
+      /* 2026-12-19：书单封面/预览图（R2 covers/）——只允许 book-<数字> 与 p-<hex> 两种名字 */
+      if (p.indexOf("/c/") === 0 && req.method === "GET") {
+        const name = decodeURIComponent(p.slice(3));
+        if (!/^(book-[0-9]{1,12}|p-[a-f0-9]{8,40})$/.test(name)) {
+          return new Response("not found", { status: 404 });
+        }
+        const obj = await env.BUCKET.get("covers/" + name);
+        if (!obj) return new Response("not found", { status: 404 });
+        const ct = (obj.httpMetadata && obj.httpMetadata.contentType) || "image/jpeg";
+        return new Response(obj.body, { status: 200,
+          headers: { "Content-Type": ct, "Cache-Control": "public, max-age=86400" } });
       }
       if ((p === "/books" || p.startsWith("/books/")) && req.method === "GET") {
         const token = p.startsWith("/books/") ? decodeURIComponent(p.slice("/books/".length)) : "";
