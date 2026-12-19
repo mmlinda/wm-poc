@@ -128,7 +128,7 @@ def _find_fid(lzy, name):
     return 0
 
 
-def _upload_raw(ck, path, filename):
+def _upload_raw(ck, path, filename, folder_id="-1"):
     """按 AList 当前蓝奏驱动实现：PC 端 HTML5 上传（html5up.php）。
     旧 fileup.php 已 404。表单：task=1 vie=2 ve=2 id=WU_FILE_0 name=... folder_id_bb_n=-1
     + upload_file（multipart）；返回 {"zt":1,"text":[{"id":"..."}]}。
@@ -142,7 +142,7 @@ def _upload_raw(ck, path, filename):
         "Accept-Language": "zh-CN,zh;q=0.9",
     }
     data = {"task": "1", "vie": "2", "ve": "2", "id": "WU_FILE_0",
-            "name": filename, "folder_id_bb_n": "-1"}
+            "name": filename, "folder_id_bb_n": str(folder_id)}
     last = ""
     for base in ("https://pc.woozooo.com", "https://up.woozooo.com"):
         sess = _rq.Session()
@@ -190,76 +190,118 @@ def lanzou_client_soft(ck):
     return lzy
 
 
+def _ensure_dir(lzy, parent, name):
+    """找/建蓝奏目录（mkdir 内部已存在就返回 id）。返回 folder_id。"""
+    fid = lzy.mkdir(parent, name, "")
+    if isinstance(fid, (tuple, list)):
+        fid = fid[0]
+    fid = int(fid or 0)
+    if fid <= 0:
+        raise RuntimeError("建目录 %r 失败（返回 %s）" % (name, fid))
+    return fid
+
+
 def upload_one(job_id, cb, job):
-    """下载成品 → 上传蓝奏 → 取分享链接 → 回调。"""
-    url = job.get("download_url") or ""
-    name = job.get("filename") or "book.epub"
-    if not url:
+    """下载成品（多版本都下）→ 上传到 根/打标分享/书名/QQ号/ → 每个版本各建分享链接 → 回调。
+    主链接（share_url）= 最末尾（最后上传）那个版本。"""
+    files = job.get("files") or []
+    if not files and job.get("download_url"):
+        files = [{"filename": job.get("filename") or "book.epub",
+                  "download_url": job.get("download_url"), "version_id": job.get("version_id")}]
+    if not files:
         post_cb(job_id, cb, {"mode": "upload", "ok": False, "error": "没有下载地址（成品 key 缺失）"})
         return
-    tmp = "/tmp/" + name.replace("/", "_").replace("\\", "_")
+    book_title = str(job.get("book_title") or ("book_" + str(job.get("book_id") or ""))).strip() or "未名书"
+    qq = str(job.get("qq") or "")
+    ck = _parse_cookie(LZ_COOKIE)
+    # 登录态：task5 zt==1
     try:
-        with requests.get(url, stream=True, timeout=120) as r:
-            r.raise_for_status()
-            with open(tmp, "wb") as f:
-                for chunk in r.iter_content(1024 * 256):
-                    if chunk:
-                        f.write(chunk)
-        size = os.path.getsize(tmp)
-        log("下载完成 %s %.1fMB" % (name, size / 1048576.0))
-        if size > 100 * 1024 * 1024:
+        chk = requests.post("https://pc.woozooo.com/doupload.php",
+                            data={"task": "5", "folder_id": "-1", "pg": "1"}, cookies=ck,
+                            headers={"User-Agent": "Mozilla/5.0",
+                                     "Referer": "https://pc.woozooo.com/mydisk.php"}, timeout=20)
+        if str(chk.json().get("zt")) != "1":
             post_cb(job_id, cb, {"mode": "upload", "ok": False,
-                                "error": "文件 %.1fMB 超过蓝奏单文件 100MB 限制" % (size / 1048576.0)})
+                                 "error": "蓝奏 Cookie 未登录（task5 zt=%s）" % chk.json().get("zt")})
             return
-        ck = _parse_cookie(LZ_COOKIE)
-        # 先确认登录态（task5 zt=1），不走 lzy.login_by_cookie 的 account 页面判断
-        import requests as _rq2
-        chk = _rq2.post("https://pc.woozooo.com/doupload.php",
-                        data={"task": "5", "folder_id": "-1", "pg": "1"},
-                        cookies=ck, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://pc.woozooo.com/mydisk.php"},
-                        timeout=20)
-        try:
-            if str(chk.json().get("zt")) != "1":
-                post_cb(job_id, cb, {"mode": "upload", "ok": False,
-                                     "error": "蓝奏 Cookie 未登录（task5 zt=%s）" % chk.json().get("zt")})
-                return
-        except Exception:  # noqa: BLE001
-            post_cb(job_id, cb, {"mode": "upload", "ok": False,
-                                 "error": "蓝奏登录态检查异常: " + " ".join(chk.text[:120].split())})
-            return
-        fid = _upload_raw(ck, tmp, os.path.basename(tmp))
-        lzy = lanzou_client_soft(ck)
-        info = lzy.get_share_info(fid)
-        share_url = str(getattr(info, "url", "") or "")
-        pwd = str(getattr(info, "pwd", "") or "")
-        if not share_url:
-            post_cb(job_id, cb, {"mode": "upload", "ok": False,
-                                "error": "拿到文件 id=%s 但没取到分享链接" % fid})
-            return
-        log("分享链接 %s 提取码 %s" % (share_url, pwd))
-        post_cb(job_id, cb, {"mode": "upload", "ok": True, "share_url": share_url,
-                             "share_pwd": pwd, "remote_id": str(fid), "expire_days": 1})
     except Exception as e:  # noqa: BLE001
-        log("upload 异常: %s" % e)
-        post_cb(job_id, cb, {"mode": "upload", "ok": False, "error": str(e)[:280]})
-    finally:
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except Exception:  # noqa: BLE001
-            pass
-
-
-def delete_one(job_id, cb, remote_id):
-    """删除蓝奏上的文件（让分享立即失效）。"""
-    # 注意：定时清理每条带自己的 cb token（不是环境变量里的 JOB_CB）
+        post_cb(job_id, cb, {"mode": "upload", "ok": False,
+                             "error": "蓝奏登录态检查异常: %r" % e})
+        return
+    lzy = lanzou_client_soft(ck)
+    # 归档目录：根 / 打标分享 / 书名 / QQ号
     try:
-        lzy = lanzou_client()
-        fid = int(remote_id or 0)
-        if not fid:
-            post_cb(job_id, cb, {"mode": "delete", "ok": True})
+        d_root = _ensure_dir(lzy, "-1", "打标分享")
+        d_book = _ensure_dir(lzy, d_root, book_title)
+        d_qq = _ensure_dir(lzy, d_book, qq or "unknown")
+    except Exception as e:  # noqa: BLE001
+        post_cb(job_id, cb, {"mode": "upload", "ok": False,
+                             "error": ("目录创建失败: %s" % e)[:260]})
+        return
+    versions = []
+    for idx, f in enumerate(files):
+        url = f.get("download_url") or ""
+        name = (f.get("filename") or ("book_%d.epub" % idx)).replace("/", "_").replace("\\", "_")
+        if not url:
+            continue
+        tmp = "/tmp/nd_%s_%d_%s" % (job_id[:8], idx, name)
+        try:
+            with requests.get(url, stream=True, timeout=180) as rr:
+                rr.raise_for_status()
+                with open(tmp, "wb") as fh:
+                    for chunk in rr.iter_content(1024 * 256):
+                        if chunk:
+                            fh.write(chunk)
+            sz = os.path.getsize(tmp)
+            if sz > 100 * 1024 * 1024:
+                raise RuntimeError("文件 %.1fMB 超过蓝奏单文件 100MB 限制" % (sz / 1048576.0))
+            fid = _upload_raw(ck, tmp, name, str(d_qq))
+            info = lzy.get_share_info(fid)
+            s_url = str(getattr(info, "url", "") or "")
+            s_pwd = str(getattr(info, "pwd", "") or "")
+            if not s_url:
+                raise RuntimeError("拿到文件 id=%s 但没取到分享链接" % fid)
+            versions.append({"version_id": f.get("version_id"), "filename": name,
+                             "remote_id": str(fid), "share_url": s_url,
+                             "share_pwd": s_pwd, "folder_id": str(d_qq)})
+            log("版本 %s → %s (fid=%s) 提取码 %s" % (name, s_url, fid, s_pwd))
+        except Exception as e:  # noqa: BLE001
+            log("版本 %s 上传失败: %r" % (name, e))
+            post_cb(job_id, cb, {"mode": "upload", "ok": False,
+                                 "error": ("版本 %s 失败: %s" % (name, e))[:260]})
             return
-        lzy.delete(fid, is_file=True)
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:  # noqa: BLE001
+                pass
+    if not versions:
+        post_cb(job_id, cb, {"mode": "upload", "ok": False, "error": "没有任何版本上传成功"})
+        return
+    # 主链接 = 最末尾版本（versions 最后一个），Worker 统一按这个规则取
+    post_cb(job_id, cb, {"mode": "upload", "ok": True, "versions": versions, "expire_days": 1})
+
+
+def delete_one(job_id, cb, remote_ids):
+    """删除蓝奏上的文件（支持多版本：remote_ids 可为 list/逗号串/单个）。"""
+    try:
+        ck = _parse_cookie(LZ_COOKIE)
+        lzy = lanzou_client_soft(ck)
+        if isinstance(remote_ids, (list, tuple)):
+            ids = remote_ids
+        else:
+            ids = [x for x in str(remote_ids or "").replace(",", " ").split() if x]
+        for rid in ids:
+            try:
+                fid = int(rid)
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                lzy.delete(fid, is_file=True)
+            except TypeError:
+                lzy.delete(fid)
+            log("已删蓝奏文件 fid=%s" % fid)
         post_cb(job_id, cb, {"mode": "delete", "ok": True})
     except Exception as e:  # noqa: BLE001
         log("delete 异常: %s" % e)
@@ -306,7 +348,7 @@ def main():
         job = get_job(JOB_ID, JOB_CB, MODE)
         log("job=%s mode=%s status=%s" % (JOB_ID, MODE, job.get("status")))
         if MODE == "delete":
-            delete_one(JOB_ID, JOB_CB, job.get("remote_id") or "")
+            delete_one(JOB_ID, JOB_CB, job.get("remote_ids") or job.get("remote_id") or "")
         else:
             upload_one(JOB_ID, JOB_CB, job)
         return
@@ -322,7 +364,7 @@ def main():
     for it in items:
         log("清理 %s qq=%s remote=%s" % (str(it.get("id"))[:8], it.get("qq"), it.get("remote_id")))
         # 每条带 cb token（/api/netdisk/expired 签发），删完蓝奏回写把记录销掉
-        delete_one(it.get("id"), it.get("cb") or "", it.get("remote_id") or "")
+        delete_one(it.get("id"), it.get("cb") or "", it.get("remote_ids") or it.get("remote_id") or "")
         time.sleep(1)
 
 
