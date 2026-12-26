@@ -312,7 +312,7 @@ async function mailMarkOk(env, provider) {
   await sql(env,
     `INSERT INTO mail_state(provider,ok_count,updated_at) VALUES(?,1,datetime('now'))
      ON CONFLICT(provider) DO UPDATE SET ok_count=ok_count+1, fail_until=NULL,
-       updated_at=datetime('now')`, [provider]);
+       last_error='', updated_at=datetime('now')`, [provider]);
 }
 
 /* ---------------- 四家适配器（只调 HTTPS API） ---------------- */
@@ -569,6 +569,12 @@ async function checkMail(env) {
         } else { st = r.status === 401 ? "fail" : "warn"; detail = `brevo ${r.status}`; }
       } else if (c.id === "sendpulse") {
         await spToken(env, c.key);           // 取 token 本身就是鉴权
+        /* 2026-12-26：token 有效不代表发件人有效。SendPulse 会 422 "Sender is not valid"
+         * （发件地址未验证/被移除），体检要如实报红，而不是只说"鉴权通过"。 */
+        const mst = (await mailState(env)).get("sendpulse");
+        if (mst && /Sender is not valid/i.test(String(mst.last_error || ""))) {
+          st = "fail"; detail = "发件人无效（SendPulse 422 Sender is not valid）：去 SendPulse 后台重新添加/验证发件地址";
+        }
       } else if (c.id === "smtp2go") {
         /* 它的查询类接口在部分套餐/区域一律 404，不能当故障；只看 401/403（=key 失效） */
         const r = await depFetch("https://api.smtp2go.com/v3/stats/email", {
@@ -1413,7 +1419,7 @@ async function ensureBookCover(env, adminId, bookId) {
     let key = bk && bk.r2_key ? String(bk.r2_key) : "";
     if (!key) {
       const v = rowsToObjs(await sql(env,
-        "SELECT r2_key FROM book_versions WHERE book_id=? AND is_current=1 ORDER BY id LIMIT 1",
+        "SELECT r2_key FROM book_versions WHERE book_id=? AND is_current=1 AND kind<>'custom' ORDER BY id LIMIT 1",
         [bookId]))[0];
       key = v && v.r2_key ? String(v.r2_key) : "";
     }
@@ -1725,6 +1731,8 @@ async function ensureNetdisk(env) {
   ]);
   /* 多版本：versions 列存 [{version_id,filename,remote_id,share_url,share_pwd}] JSON（主链接=最末尾那个） */
   try { await sql(env, "ALTER TABLE netdisk_shares ADD COLUMN versions TEXT"); } catch (_) { /* 已存在 */ }
+  /* 2026-12-26：kind=normal 普通 A/B（成品来自 R2）；kind=custom 定制 C（Actions 内打标后直传蓝奏，不写 R2） */
+  try { await sql(env, "ALTER TABLE netdisk_shares ADD COLUMN kind TEXT DEFAULT 'normal'"); } catch (_) { /* 已存在 */ }
   _netdiskReady = true;
 }
 
@@ -1740,6 +1748,26 @@ async function dispatchNetdisk(env, id, cb, mode) {
     });
   if (r.status !== 204) return { ok: false, status: r.status, body: (await r.text()).slice(0, 200) };
   return { ok: true, status: 204 };
+}
+
+/* 2026-12-26：定制版 C 专用 workflow —— 同一 Actions 内跑水印引擎 + 直传蓝奏（不经过 R2 成品） */
+async function dispatchCustomWm(env, id, cb) {
+  const wf = env.CUSTOM_WM_WF || "custom_wm.yml";
+  try {
+    const r = await fetch(
+      `https://api.github.com/repos/${env.GH_REPO}/actions/workflows/${wf}/dispatches`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${env.GH_PAT}`, Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "wm-poc-worker",
+          "Content-Type": "application/json" },
+        body: JSON.stringify({ ref: env.GH_REF || "main",
+          inputs: { id, cb, worker: env.PUBLIC_BASE } }),
+      });
+    if (r.status !== 204) return { ok: false, status: r.status, body: (await r.text()).slice(0, 200) };
+    return { ok: true, status: 204 };
+  } catch (e) {
+    return { ok: false, status: 0, body: String((e && e.message) || e).slice(0, 200) };
+  }
 }
 
 async function dispatchTrace(env, jobId, fileUrl) {
@@ -2622,23 +2650,49 @@ const ADMIN_HTML = `<!doctype html>
     <button type="button" role="tab" data-cmode="person">按人发书</button>
   </div>
   <div id="personPane" class="hide">
-    <div class="card">
-      <h2>按人发书 <span class="sub">一个 QQ 买多本：查书 → 一键补打标 → 统一交付清单</span></h2>
-      <div class="row" style="margin-top:8px">
-        <input id="pmQQ" inputmode="numeric" placeholder="输入 QQ 号（5~12 位）" style="flex:1">
-        <button class="btn" id="pmLoad">查书</button>
+    <!-- 2026-12-26：按人发书分「发链接 / 发网盘」两个子页；原有按人发链接归到「发链接」 -->
+    <div class="steps" id="pmSubtabs" role="tablist" aria-label="按人发书方式" style="margin-bottom:6px">
+      <button type="button" role="tab" class="on" data-pm="link">发链接</button>
+      <button type="button" role="tab" data-pm="netdisk">发网盘</button>
+    </div>
+    <div id="pmLinkPane">
+      <div class="card">
+        <h2>按人发书 · 发链接 <span class="sub">一个 QQ 买多本：查书 → 一键补打标 → 统一交付清单</span></h2>
+        <div class="row" style="margin-top:8px">
+          <input id="pmQQ" inputmode="numeric" placeholder="输入 QQ 号（5~12 位）" style="flex:1">
+          <button class="btn" id="pmLoad">查书</button>
+        </div>
+        <div class="sub" id="pmInfo" style="margin-top:8px" aria-live="polite"></div>
+        <div id="pmBooks" style="margin-top:8px"></div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn" id="pmMark">批量打标</button>
+          <button class="btn sm ghost" id="pmMakeList">生成交付清单</button>
+          <button class="btn sm ghost" id="pmCopyAll">复制全部</button>
+        </div>
+        <div id="pmOut" class="sub" style="margin-top:8px" aria-live="polite"></div>
+        <textarea id="pmList" rows="10" readonly style="width:100%;margin-top:8px;display:none;
+          font-family:inherit" placeholder="清单会出现在这里"></textarea>
+        <div class="sub" style="margin-top:6px">链接沿用每本书现有的分享链接（不会新建）；已出成品的书会自动跳过打标。定制版不在本页，请切到「发网盘」。</div>
       </div>
-      <div class="sub" id="pmInfo" style="margin-top:8px" aria-live="polite"></div>
-      <div id="pmBooks" style="margin-top:8px"></div>
-      <div class="row" style="margin-top:10px">
-        <button class="btn" id="pmMark">批量打标</button>
-        <button class="btn sm ghost" id="pmMakeList">生成交付清单</button>
-        <button class="btn sm ghost" id="pmCopyAll">复制全部</button>
+    </div>
+    <div id="pmNdPane" class="hide">
+      <div class="card">
+        <h2>按人发书 · 发网盘 <span class="sub">普通书 + 定制书：打标后直传蓝奏，1 天有效</span></h2>
+        <div class="row" style="margin-top:8px">
+          <input id="pmNdQQ" inputmode="numeric" placeholder="输入 QQ 号（5~12 位）" style="flex:1">
+          <button class="btn" id="pmNdLoad">查书</button>
+        </div>
+        <div class="sub" id="pmNdInfo" style="margin-top:8px" aria-live="polite"></div>
+        <div id="pmNdBooks" style="margin-top:8px"></div>
+        <div class="row" style="margin-top:10px;flex-wrap:wrap;gap:6px">
+          <button class="btn" id="pmNdGo">批量打标并生成网盘链接</button>
+          <button class="btn sm ghost" id="pmNdCopyAll">复制交付清单</button>
+        </div>
+        <div id="pmNdOut" class="sub" style="margin-top:8px" aria-live="polite"></div>
+        <textarea id="pmNdList" rows="10" readonly style="width:100%;margin-top:8px;display:none;
+          font-family:inherit" placeholder="网盘交付清单会出现在这里"></textarea>
+        <div class="sub" style="margin-top:6px">普通书用已有成品（缺的自动补打标）再传蓝奏；定制书在 Actions 内打标后直接传「打标分享/定制/书名/QQ号/」，不写 R2 成品、不占 R2 空间。链接默认 1 天有效，过期自动删蓝奏目录。</div>
       </div>
-      <div id="pmOut" class="sub" style="margin-top:8px" aria-live="polite"></div>
-      <textarea id="pmList" rows="10" readonly style="width:100%;margin-top:8px;display:none;
-        font-family:inherit" placeholder="清单会出现在这里"></textarea>
-      <div class="sub" style="margin-top:6px">链接沿用每本书现有的分享链接（不会新建）；已出成品的书会自动跳过打标。</div>
     </div>
   </div>
   <div class="steps" id="codeSteps" role="tablist" aria-label="发码步骤">
@@ -3613,7 +3667,7 @@ function chooseKind(file) {
 function fillVersionSelect(selId) {
   var el = $(selId); if (!el) return;
   var bk = findBook(S.bookId) || {};
-  var vs = (bk.versions || []).filter(function (v) { return v.is_current; });
+  var vs = (bk.versions || []).filter(function (v) { return v.is_current && String(v.kind || 'revision') !== 'custom'; });
   if (!vs.length) {
     el.innerHTML = '<option value="0">（这本书还没上传母本）</option>';
     return;
@@ -4361,38 +4415,52 @@ function renderBookPage(){
   }
   box.innerHTML = bs.map(function(b){
     var vs = b.versions || [];
-    /* 2026-12-10：新老版本并存时默认只展开当前版，历史版收进折叠区，
-     * 避免书越更新列表越长。展开状态记在 S.openOld，重渲染后保持。 */
-    function verRow(v){
-      return '<div class="ver"><span><b>' + esc(verName(v)) + '</b></span>' +
-        '<span class="sub">' + fmtSize(v.size) + (v.is_current ? ' · 当前' : ' · 历史·仅溯源') +
-        ' <button class="lnk" data-rn="' + v.id + '" data-lb="' + esc(v.label || '') + '">改名</button>' +
+    /* 2026-12-26：普通母本版本 vs 定制版（C）分开显示；定制版不参与普通打标/领取/缺口 */
+    var norm = vs.filter(function(v){ return String(v.kind || 'revision') !== 'custom'; });
+    var cust = vs.filter(function(v){ return String(v.kind || 'revision') === 'custom'; });
+    function verRow(v, isCustom){
+      var cur = !!v.is_current;
+      var tag = isCustom ? (cur ? '定制·生效中' : '定制·历史（不参与发放）') : (cur ? '当前' : '历史·仅溯源');
+      return '<div class="ver" style="flex-wrap:wrap;gap:4px 8px">' +
+        '<span><b>' + esc(verName(v)) + '</b>' +
+          (isCustom ? ' <span class="tag on" style="font-size:10px">定制</span>' : '') + '</span>' +
+        '<span class="sub" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+          fmtSize(v.size) + ' · ' + tag +
+          ' <button class="lnk" data-rn="' + v.id + '" data-lb="' + esc(v.label || '') + '">改名</button>' +
+          (!cur ? ' <button class="lnk" data-vrestore="' + v.id + '" data-vkind="' + (isCustom ? 'custom' : 'normal') + '">恢复为当前</button>' : '') +
+          ' <button class="lnk" data-vdel="' + v.id + '" data-vlb="' + esc(verName(v)) + '" style="color:var(--bad)">删除</button>' +
         '</span></div>';
     }
-    var curVers = vs.filter(function(v){ return v.is_current; });
-    var oldVers = vs.filter(function(v){ return !v.is_current; });
-    var verHtml = vs.length ? curVers.map(verRow).join("") :
-      '<div class="sub" style="padding:6px 0">还没有上传母本</div>';
+    var curVers = norm.filter(function(v){ return v.is_current; });
+    var oldVers = norm.filter(function(v){ return !v.is_current; });
+    var verHtml = norm.length ? curVers.map(function(v){ return verRow(v, false); }).join("") :
+      '<div class="sub" style="padding:6px 0">' + (cust.length ? '还没有普通母本' : '还没有上传母本') + '</div>';
     if (oldVers.length) {
       var bid = Number(b.id), opened = !!S.openOld[bid];
       verHtml += '<button class="lnk oldtog" data-oldtog="' + bid + '" data-oldn="' + oldVers.length + '">' +
         (opened ? '收起历史版本' : '展开历史版本（' + oldVers.length + '）') + '</button>' +
         '<div class="oldvers"' + (opened ? '' : ' style="display:none"') + '>' +
-        oldVers.map(verRow).join("") + '</div>';
+        oldVers.map(function(v){ return verRow(v, false); }).join("") + '</div>';
     }
+    var custHtml = cust.length ? cust.map(function(v){ return verRow(v, true); }).join("") :
+      '<div class="sub" style="padding:3px 0">还没有定制书（定制版只在按人发书→发网盘发放，不进领取页）</div>';
     return '<div class="card">' +
       '<div class="bk-h">' +
         /* 2026-12-11：无空格英文长词（如书名单词拼接）会撑破卡片，强制换行 */
         '<div style="min-width:0;overflow-wrap:anywhere;word-break:break-word"><b>' + esc(b.title) + '</b>' +
-          '<div class="sub">' + fmtSize(b.size) + ' · ' + vs.length + ' 个版本 · ' +
+          '<div class="sub">' + fmtSize(b.size) + ' · ' + vs.length + ' 个版本' +
+          (cust.length ? ('（含定制 ' + cust.length + '）') : '') + ' · ' +
           (b.code_count || 0) + ' 个码</div></div>' +
         '<div style="display:flex;gap:6px;flex:0 0 auto">' +
         '<span class="tag mode">' + (b.mode === 'multi' ? '多格式' : '单版本') + '</span>' +
         '<span class="tag ' + (b.live ? 'on' : 'off') + '">' + (b.live ? '开放中' : '已关闭') + '</span></div>' +
       '</div>' +
-      '<div class="verlist">' + verHtml + '</div>' +
+      '<div class="verlist">' + verHtml +
+        '<div class="sub" style="margin-top:10px;font-weight:600">定制书</div>' + custHtml +
+      '</div>' +
       '<div class="row" style="margin-top:10px">' +
         '<button class="btn sm ghost" data-up="' + b.id + '">上传新版本</button>' +
+        '<button class="btn sm ghost" data-up-custom="' + b.id + '">上传定制书</button>' +
         '<button class="btn sm ghost" data-blink="' + b.id + '">生成短链</button>' +
         '<button class="btn sm ghost" data-share="' + b.id + '">分享设置</button>' +
         '<button class="btn sm ghost" data-del="' + b.id + '" style="color:var(--bad)">删除</button>' +
@@ -4424,7 +4492,10 @@ function renderBookPage(){
     };
   });
   Array.prototype.forEach.call(document.querySelectorAll("[data-up]"), function(x){
-    x.onclick = function(){ UP_BOOK = Number(x.getAttribute("data-up")); $("filePick").value = ""; $("filePick").click(); };
+    x.onclick = function(){ UP_CUSTOM = false; UP_BOOK = Number(x.getAttribute("data-up")); $("filePick").value = ""; $("filePick").click(); };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-up-custom]"), function(x){
+    x.onclick = function(){ UP_CUSTOM = true; UP_BOOK = Number(x.getAttribute("data-up-custom")); $("filePick").value = ""; $("filePick").click(); };
   });
   Array.prototype.forEach.call(document.querySelectorAll("[data-share]"), function(x){
     x.onclick = function(){ openShare(Number(x.getAttribute("data-share"))); };
@@ -4448,9 +4519,42 @@ function renderBookPage(){
       });
     };
   });
+  /* 恢复历史版本为当前 */
+  Array.prototype.forEach.call(document.querySelectorAll("[data-vrestore]"), function(x){
+    x.onclick = function(){
+      var vid = Number(x.getAttribute("data-vrestore"));
+      var isC = x.getAttribute("data-vkind") === "custom";
+      var msg = isC ? "把这个历史定制版恢复为「生效中」？\\n\\n恢复后才会出现在「按人发书 → 发网盘」里。"
+        : "把这个历史版本恢复为当前版本？\\n\\n恢复 revision 版本会归档其它当前版本（含定制版）；正在分享的链接会改用这版母本重新打标才出成品。";
+      if (!confirm(msg)) return;
+      api("/api/admin/versions/" + vid + "/restore", { method: "POST" })
+        .then(function(r){
+          var d = r.data || {};
+          if (!d.ok) { toast(d.error || "恢复失败", "err"); return; }
+          toast("已恢复为当前版本", "ok");
+          loadBooks().then(function(){ loadBookPage(); if (typeof renderMarkStep === "function") renderMarkStep(); });
+        });
+    };
+  });
+  /* 删除单个母本版本 */
+  Array.prototype.forEach.call(document.querySelectorAll("[data-vdel]"), function(x){
+    x.onclick = function(){
+      var vid = Number(x.getAttribute("data-vdel"));
+      var lb = x.getAttribute("data-vlb") || ("版本 " + vid);
+      if (!confirm("删除母本版本「" + lb + "」？\\n\\n会同时删掉 R2 里的这份母本；已有成品或水印记录的版本不能删。")) return;
+      api("/api/admin/versions/" + vid, { method: "DELETE" })
+        .then(function(r){
+          var d = r.data || {};
+          if (!d.ok) { toast(d.error || "删除失败", "err"); return; }
+          toast("已删除版本：" + lb, "ok");
+          loadBooks().then(function(){ loadBookPage(); if (typeof renderMarkStep === "function") renderMarkStep(); });
+        });
+    };
+  });
 }
 
 var UP_BOOK = 0;
+var UP_CUSTOM = false;
 function upStatus(text, bad) {
   var el = document.getElementById("upProg");
   if (!el) {
@@ -4508,6 +4612,11 @@ $("filePick").onchange = function(){
   if (!f) return;
   if (!/\.epub$/i.test(f.name)) { toast("只支持 .epub 文件", "err"); return; }
   if (f.size > 100 * 1024 * 1024) { toast("单个文件不能超过 100MB", "err"); return; }
+  if (UP_CUSTOM) {
+    UP_CUSTOM = false;
+    uploadBook(bookId, f, "custom");
+    return;
+  }
   chooseKind(f).then(function (kind) {
     if (!kind) return;
     uploadBook(bookId, f, kind);
@@ -7370,6 +7479,212 @@ if ($("pmCopyAll")) $("pmCopyAll").onclick = function () {
   copyText(t, this);
 };
 
+/* ---------- 2026-12-26：按人发书 · 子页（发链接 / 发网盘）+ 发网盘流程 ---------- */
+var PM_SUB = "link";
+function pmSub(mode) {
+  PM_SUB = mode === "netdisk" ? "netdisk" : "link";
+  if ($("pmSubtabs")) Array.prototype.forEach.call($("pmSubtabs").querySelectorAll("button"), function (b) {
+    var on = b.getAttribute("data-pm") === PM_SUB;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  if ($("pmLinkPane")) $("pmLinkPane").classList.toggle("hide", PM_SUB !== "link");
+  if ($("pmNdPane")) $("pmNdPane").classList.toggle("hide", PM_SUB !== "netdisk");
+}
+if ($("pmSubtabs")) $("pmSubtabs").onclick = function (e) {
+  var b = e.target && e.target.closest ? e.target.closest("button[data-pm]") : null;
+  if (b) pmSub(b.getAttribute("data-pm"));
+};
+
+var PMND = { qq: "", books: [], customs: [], tasks: [], busy: false };
+
+function pmNdSelected() {
+  return Array.prototype.map.call(document.querySelectorAll("#pmNdBooks .pmndck:checked"), function (c) {
+    return {
+      kind: c.getAttribute("data-kind"),
+      book_id: Number(c.getAttribute("data-bid")),
+      version_id: Number(c.getAttribute("data-vid") || 0),
+      title: c.getAttribute("data-title") || "",
+      label: c.getAttribute("data-label") || ""
+    };
+  });
+}
+function pmNdRender() {
+  var box = $("pmNdBooks"); if (!box) return;
+  var html = "";
+  if (PMND.books.length) {
+    html += '<div class="sub" style="font-weight:600;margin:2px 0 4px">可分享的书（普通版）</div>' +
+      '<label class="chk" style="display:block;margin:3px 0"><input type="checkbox" id="pmNdAll"> 全选普通书</label>' +
+      PMND.books.map(function (b) {
+        return '<label class="chk" style="display:block;margin:4px 0 4px 2px"><input type="checkbox" class="pmndck" data-kind="normal" data-bid="' + b.id + '" data-vid="0" data-title="' + esc(b.title) + '"> ' +
+          '<b>' + esc(b.title) + '</b> ' + (b.open ? '<span class="tag on">开放中</span>' : '<span class="tag off">已关闭（仍可发网盘）</span>') +
+          '</label>';
+      }).join("");
+  }
+  if (PMND.customs.length) {
+    html += '<div class="sub" style="font-weight:600;margin:8px 0 4px">定制书（只在本页发放，不进领取页）</div>' +
+      PMND.customs.map(function (v) {
+        return '<label class="chk" style="display:block;margin:4px 0 4px 2px"><input type="checkbox" class="pmndck" data-kind="custom" data-bid="' + v.book_id + '" data-vid="' + v.version_id + '" data-title="' + esc(v.book_title) + '" data-label="' + esc(v.label || "") + '"> ' +
+          '<b>' + esc(v.book_title) + '</b> <span class="tag on">定制</span> <span class="sub">' + esc(v.label || ("版本 " + v.version_no)) + '</span></label>';
+      }).join("");
+  }
+  box.innerHTML = html || '<div class="empty">这个 QQ 当前没有可分享的书，也没有生效中的定制书</div>';
+}
+if ($("pmNdBooks")) $("pmNdBooks").onchange = function (e) {
+  var t = e.target;
+  if (!t) return;
+  if (t.id === "pmNdAll") {
+    Array.prototype.forEach.call(this.querySelectorAll(".pmndck"), function (c) { c.checked = t.checked; });
+  }
+};
+if ($("pmNdLoad")) $("pmNdLoad").onclick = function () {
+  var qq = ($("pmNdQQ").value || "").trim();
+  if (!(qq.length >= 5 && qq.length <= 12 && /^[0-9]+$/.test(qq))) { toast("填 5~12 位 QQ 号", "err"); return; }
+  if ($("pmNdInfo")) $("pmNdInfo").textContent = "查书中…";
+  api("/api/admin/qq/netdisk-books?qq=" + encodeURIComponent(qq)).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { if ($("pmNdInfo")) $("pmNdInfo").textContent = d.error || "查询失败"; return; }
+    PMND.qq = qq; PMND.books = d.books || []; PMND.customs = d.customs || [];
+    pmNdRender();
+    if ($("pmNdInfo")) $("pmNdInfo").innerHTML = 'QQ <b>' + esc(qq) + '</b> 所在组：' +
+      ((d.groups || []).length ? d.groups.map(function (g) { return esc(g.name); }).join("、") : "（没有分组）") +
+      ' · 可分享 <b>' + PMND.books.length + '</b> 本 · 定制书 <b>' + PMND.customs.length + '</b> 本（默认都不勾）';
+    if ($("pmNdOut")) $("pmNdOut").innerHTML = "";
+    if ($("pmNdList")) { $("pmNdList").style.display = "none"; $("pmNdList").value = ""; }
+  }, function () { if ($("pmNdInfo")) $("pmNdInfo").textContent = "网络异常"; });
+};
+
+function pmNdRow(t) {
+  var st = t.state === "done" ? '<span class="tag on">已生成</span>'
+    : (t.state === "failed" ? '<span class="tag bad">失败</span>'
+    : '<span class="tag off">' + esc(t.stateText || "处理中") + '</span>');
+  var extra = "";
+  if (t.state === "done" && t.url) extra = '<div class="sub" style="word-break:break-all">' + esc(t.url) + (t.pwd ? ("  提取码：" + esc(t.pwd)) : "") + '</div>';
+  if (t.state === "failed" && t.err) extra = '<div class="bad" style="word-break:break-all">' + esc(t.err) + '</div>';
+  return '<div style="padding:5px 0;border-bottom:1px dashed var(--line)"><div><b>' + esc(t.title) + '</b>' +
+    (t.kind === "custom" ? (' <span class="tag on">定制' + (t.label ? ("·" + esc(t.label)) : "") + '</span>') : '') +
+    ' ' + st + '</div>' + extra + '</div>';
+}
+function pmNdDraw() {
+  var out = $("pmNdOut"); if (!out) return;
+  out.innerHTML = PMND.tasks.map(pmNdRow).join("");
+  var ready = PMND.tasks.filter(function (t) { return t.state === "done" && t.url; });
+  var nl = String.fromCharCode(10);
+  var parts = ready.map(function (t) {
+    var nm = t.title + (t.kind === "custom" ? ("（定制" + (t.label ? ("·" + t.label) : "") + "）") : "");
+    return nm + nl + t.url + (t.pwd ? ("  提取码：" + t.pwd) : "");
+  });
+  var ta = $("pmNdList");
+  if (ta) {
+    if (parts.length) { ta.style.display = "block"; ta.value = parts.join(nl + nl); }
+    else { ta.style.display = "none"; ta.value = ""; }
+  }
+}
+function pmNdPollPlan(t, done) {
+  var tries = 0;
+  (function tick() {
+    api("/api/wm/plans/" + t.plan).then(function (r) {
+      var d = r.data || {};
+      if (d.status === "done") { t.stateText = "打标完成，上传网盘…"; pmNdDraw(); done(true); }
+      else if (d.status === "failed") { t.state = "failed"; t.err = "打标失败"; pmNdDraw(); done(false); }
+      else {
+        tries++;
+        t.stateText = "打标中…（" + Math.round(tries * 5) + "s）"; pmNdDraw();
+        setTimeout(tick, 5000);
+      }
+    }, function () { setTimeout(tick, 6000); });
+  })();
+}
+function pmNdPollShare(t, done) {
+  var tries = 0;
+  (function tick() {
+    api("/api/admin/netdisk/shares?book_id=" + t.book_id).then(function (r) {
+      var list = (r.data || {}).shares || [];
+      var row = list.filter(function (x) { return String(x.id) === String(t.ndId); })[0];
+      if (!row) { t.state = "failed"; t.err = "任务不见了，去「网盘备用链接」看看"; pmNdDraw(); done(false); return; }
+      if (row.status === "ready" && row.share_url) {
+        t.state = "done"; t.url = row.share_url; t.pwd = row.share_pwd || "";
+        pmNdDraw(); done(true);
+      } else if (row.status === "failed") {
+        t.state = "failed"; t.err = row.error || "网盘生成失败"; pmNdDraw(); done(false);
+      } else {
+        tries++;
+        t.stateText = "上传网盘…（" + Math.round(tries * 4) + "s）"; pmNdDraw();
+        if (tries > 150) { t.state = "failed"; t.err = "超时，稍后到「网盘备用链接」查看"; pmNdDraw(); done(false); }
+        else setTimeout(tick, 4000);
+      }
+    }, function () { setTimeout(tick, 5000); });
+  })();
+}
+function pmNdAfterMark(t, done) {
+  api("/api/admin/netdisk/share", { method: "POST", body: { book_id: t.book_id, qq: PMND.qq } }).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { t.state = "failed"; t.err = d.error || "生成网盘链接失败"; pmNdDraw(); done(false); return; }
+    if (d.status === "ready" && d.share_url) {
+      t.state = "done"; t.url = d.share_url; t.pwd = d.share_pwd || "";
+      pmNdDraw(); done(true); return;
+    }
+    t.ndId = d.id; t.stateText = "上传网盘…"; pmNdDraw();
+    pmNdPollShare(t, done);
+  }, function () { t.state = "failed"; t.err = "网络异常"; pmNdDraw(); done(false); });
+}
+function pmNdStartCustom(t, done) {
+  api("/api/admin/netdisk/custom", { method: "POST", body: { book_id: t.book_id, qq: PMND.qq, version_id: t.version_id } }).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { t.state = "failed"; t.err = d.error || "生成定制网盘链接失败"; pmNdDraw(); done(false); return; }
+    if (d.status === "ready" && d.share_url) {
+      t.state = "done"; t.url = d.share_url; t.pwd = d.share_pwd || "";
+      pmNdDraw(); done(true); return;
+    }
+    t.ndId = d.id; t.stateText = "打标并上传网盘…"; pmNdDraw();
+    pmNdPollShare(t, done);
+  }, function () { t.state = "failed"; t.err = "网络异常"; pmNdDraw(); done(false); });
+}
+if ($("pmNdGo")) $("pmNdGo").onclick = function () {
+  var btn = this;
+  if (!PMND.qq) { toast("先输入 QQ 点「查书」", "err"); return; }
+  var sel = pmNdSelected();
+  if (!sel.length) { toast("先勾选要发的书（普通书或定制书）", "err"); return; }
+  if (PMND.busy) { toast("上一批还在生成，请稍候", "err"); return; }
+  PMND.busy = true; btn.disabled = true; btn.textContent = "生成中…";
+  PMND.tasks = sel.map(function (x) {
+    return { kind: x.kind, book_id: x.book_id, version_id: x.version_id, title: x.title, label: x.label,
+             state: "working", stateText: "准备提交…", url: "", pwd: "", err: "", plan: "", ndId: "" };
+  });
+  pmNdDraw();
+  var left = PMND.tasks.length;
+  function finishOne() {
+    left--;
+    if (left > 0) return;
+    PMND.busy = false; btn.disabled = false; btn.textContent = "批量打标并生成网盘链接";
+    pmNdDraw();
+    var ok = PMND.tasks.filter(function (t) { return t.state === "done"; }).length;
+    var bad = PMND.tasks.length - ok;
+    toast("完成 " + ok + " 本" + (bad ? ("，失败 " + bad + " 本") : "") + "（清单已生成）", bad ? "err" : "ok");
+  }
+  PMND.tasks.forEach(function (t) {
+    if (t.kind === "custom") { pmNdStartCustom(t, finishOne); return; }
+    t.stateText = "提交打标…"; pmNdDraw();
+    api("/api/wm/jobs", { method: "POST", body: { book_id: t.book_id, qqs: [PMND.qq] } }).then(function (r) {
+      var d = r.data || {};
+      if (d.plan_id) {
+        t.plan = d.plan_id; t.stateText = "打标中…"; pmNdDraw();
+        pmNdPollPlan(t, function (ok) { if (ok) pmNdAfterMark(t, finishOne); else finishOne(); });
+      } else if (d.ok) {
+        t.stateText = "已有成品，上传网盘…"; pmNdDraw();
+        pmNdAfterMark(t, finishOne);
+      } else {
+        t.state = "failed"; t.err = d.error || "提交打标失败"; pmNdDraw(); finishOne();
+      }
+    }, function () { t.state = "failed"; t.err = "提交打标网络异常"; pmNdDraw(); finishOne(); });
+  });
+};
+if ($("pmNdCopyAll")) $("pmNdCopyAll").onclick = function () {
+  var t = ($("pmNdList") && $("pmNdList").value || "").trim();
+  if (!t) { toast("还没有可复制的清单（先生成网盘链接）", "err"); return; }
+  copyText(t, this);
+};
+
 /* ---------- 2026-12-19：联系人一次加多组（单人多选 / 粘贴书单批量） ---------- */
 if ($("bgPick")) $("bgPick").onclick = function () {
   var qq = ($("bgQQ").value || "").trim();
@@ -7746,6 +8061,7 @@ function loadNetdiskShares() {
       return '<div class="cr"><div class="cr-top">' +
         '<input type="checkbox" class="ndck" data-ndck="' + esc(x.id) + '">' +
         '<b>' + esc(x.qq) + '</b>' + st +
+        (x.kind === 'custom' ? ('<span class="tag on">定制' + (x.version_label ? ('·' + esc(x.version_label)) : '') + '</span>') : '') +
         '<span class="sub">' + esc(x.book_title || ("书 " + x.book_id)) + ' · ' + esc(x.filename || "") +
         (vs.length > 1 ? (' · ' + vs.length + ' 个版本') : '') + '</span>' +
         '<span class="use">' + esc(expTxt) + '</span></div>' +
@@ -10013,8 +10329,10 @@ export default {
         if (p === "/api/admin/upload" && req.method === "POST") {
           const bookId = Number(url.searchParams.get("book_id") || 0);
           const label = String(url.searchParams.get("label") || "").slice(0, 40);
-          // revision = 新版本替换旧版（只发最新）；variant = 另一个格式，与现有并存
-          const kind = url.searchParams.get("kind") === "variant" ? "variant" : "revision";
+          // revision = 新版本替换旧版（只发最新）；variant = 另一个格式，与现有并存；
+          // custom = 定制书母本（挂在原书下，供定制打标/溯源；不参与普通发放/领取/缺口）
+          const kindRaw = url.searchParams.get("kind");
+          const kind = kindRaw === "variant" ? "variant" : (kindRaw === "custom" ? "custom" : "revision");
           const rawName = String(url.searchParams.get("filename") || "book.epub");
           // Content-Length 是首选；某些运行环境（Node fetch / 部分代理）会丢掉它，
           // 所以前端额外带一个 X-File-Size 兜底 —— 没有长度就无法做配额熔断。
@@ -10061,21 +10379,122 @@ export default {
             { q: `INSERT INTO book_versions(book_id,version_no,label,r2_key,filename,size,is_current,kind)
                   VALUES(?,?,?,?,?,?,1,?)`,
               args: [bookId, vno, label || baseName, key, safe, len, kind] },
-            { q: `UPDATE books SET r2_key=?, size=?, mode=? WHERE id=?`,
-              args: [key, len, kind === "variant" ? "multi" : "single", bookId] },
           ];
-          // 修订版：只有最新一版参与打标/分享，旧的留作溯源
-          if (kind === "revision") {
-            stmts.push({ q: `UPDATE book_versions SET is_current=0 WHERE book_id=? AND version_no<>?`,
-                         args: [bookId, vno] });
+          if (kind !== "custom") {
+            stmts.push({ q: `UPDATE books SET r2_key=?, size=?, mode=? WHERE id=?`,
+              args: [key, len, kind === "variant" ? "multi" : "single", bookId] });
+            // 修订版：只有最新一版参与打标/分享，旧的留作溯源（定制版也随当前版归档）
+            if (kind === "revision") {
+              stmts.push({ q: `UPDATE book_versions SET is_current=0 WHERE book_id=? AND version_no<>?`,
+                           args: [bookId, vno] });
+            }
           }
           await sqlMany(env, stmts);
           return j({ ok: true, book_id: bookId, version_no: vno, kind,
                      label: label || baseName, filename: safe, key, size: len }, 200, origin);
         }
 
+        /* 2026-12-26：删除单个母本版本（上传错了 / 误操作）。
+         * 保护：在跑批次、已有成品、已有水印映射的版本不能删（先清成品/确认未使用），
+         * 删的是当前版本时自动把剩下的最新普通版本提为当前（不会把定制版提成主母本）。 */
+        if (p.startsWith("/api/admin/versions/") && req.method === "DELETE" && p.split("/").length === 5) {
+          const vid = Number(p.split("/").pop() || 0);
+          if (!vid) return j({ ok: false, error: "bad id" }, 400, origin);
+          const v = rowsToObjs(await sql(env,
+            `SELECT v.*, b.admin_id, b.title AS book_title
+               FROM book_versions v JOIN books b ON b.id=v.book_id
+              WHERE v.id=? AND b.admin_id=?`, [vid, adminId]))[0];
+          if (!v) return j({ ok: false, error: "版本不存在" }, 404, origin);
+          const fly = Number(rowsToObjs(await sql(env,
+            "SELECT COUNT(*) AS n FROM wm_batches WHERE version_id=? AND status IN ('queued','running')", [vid]))[0]?.n || 0);
+          if (fly > 0) {
+            return j({ ok: false, code: "VERSION_BATCH_RUNNING",
+                       error: `这个版本还有 ${fly} 个打标批次在跑，等结束再删` }, 409, origin);
+          }
+          const fcnt = Number(rowsToObjs(await sql(env,
+            "SELECT COUNT(*) AS n FROM files WHERE version_id=?", [vid]))[0]?.n || 0);
+          if (fcnt > 0) {
+            return j({ ok: false, code: "VERSION_IN_USE",
+                       error: `这个版本已有 ${fcnt} 份成品，不能直接删（先到「成品台账」清理成品）` }, 409, origin);
+          }
+          const mcnt = Number(rowsToObjs(await sql(env,
+            "SELECT COUNT(*) AS n FROM wm_mapping WHERE version_id=?", [vid]))[0]?.n || 0);
+          const force = url.searchParams.get("force") === "1";
+          if (mcnt > 0 && !force) {
+            return j({ ok: false, code: "VERSION_TRACE_IN_USE",
+                       error: `这个版本已有 ${mcnt} 条水印溯源记录；删除会让溯源断档。确需删除请带 force=1` }, 409, origin);
+          }
+          await sql(env, "DELETE FROM book_versions WHERE id=?", [vid]);
+          /* 如果没有当前普通版，把剩余最新普通版提为当前 */
+          const rest = rowsToObjs(await sql(env,
+            "SELECT * FROM book_versions WHERE book_id=? ORDER BY version_no DESC", [v.book_id]));
+          const curNorm = rest.filter((x) => Number(x.is_current) === 1 && String(x.kind || "") !== "custom");
+          let promoted = null;
+          if (!curNorm.length) {
+            const pick = rest.find((x) => String(x.kind || "") !== "custom");
+            if (pick) {
+              await sql(env, "UPDATE book_versions SET is_current=1 WHERE id=?", [pick.id]);
+              promoted = Number(pick.id);
+            }
+          }
+          const curRoots = rowsToObjs(await sql(env,
+            "SELECT * FROM book_versions WHERE book_id=? AND is_current=1 AND kind<>'custom' ORDER BY version_no DESC",
+            [v.book_id]));
+          if (curRoots.length) {
+            await sql(env, "UPDATE books SET r2_key=?, size=?, mode=? WHERE id=?",
+              [curRoots[0].r2_key, Number(curRoots[0].size || 0), curRoots.length > 1 ? "multi" : "single", v.book_id]);
+          } else {
+            await sql(env, "UPDATE books SET r2_key='', size=0 WHERE id=?", [v.book_id]);
+          }
+          try { if (v.r2_key) await env.BUCKET.delete(v.r2_key); } catch (_) { /* 对象可能已不存在 */ }
+          try { await recomputeUsage(env, { force: true }); } catch (_) { /* 不影响结果 */ }
+          return j({ ok: true, deleted: vid, promoted, message: "已删除该版本" }, 200, origin);
+        }
+
+        /* 2026-12-26：历史版本恢复为当前（误操作把正在分享的版本归档了）。
+         * 普通 revision：恢复它 = 其它当前版（含定制）归档，和上传新修订版同语义；
+         * variant：只把它设为当前，与现有当前版并存；
+         * custom：恢复为生效中的定制版（不参与普通发放，仅在按人发书→发网盘可见）。 */
+        if (p.startsWith("/api/admin/versions/") && p.endsWith("/restore") && req.method === "POST") {
+          const vid = Number(p.split("/")[4] || 0);
+          if (!vid) return j({ ok: false, error: "bad id" }, 400, origin);
+          const v = rowsToObjs(await sql(env,
+            `SELECT v.*, b.admin_id FROM book_versions v JOIN books b ON b.id=v.book_id
+              WHERE v.id=? AND b.admin_id=?`, [vid, adminId]))[0];
+          if (!v) return j({ ok: false, error: "版本不存在" }, 404, origin);
+          const kind = String(v.kind || "revision");
+          if (kind === "custom") {
+            const curNorm = Number(rowsToObjs(await sql(env,
+              "SELECT COUNT(*) AS n FROM book_versions WHERE book_id=? AND is_current=1 AND kind<>'custom'",
+              [v.book_id]))[0]?.n || 0);
+            if (!curNorm) {
+              return j({ ok: false, error: "这本书还没有当前普通版本，先把一个普通版本恢复为当前，再恢复定制版" }, 409, origin);
+            }
+            await sql(env, "UPDATE book_versions SET is_current=1 WHERE id=?", [vid]);
+            return j({ ok: true, restored: vid, kind }, 200, origin);
+          }
+          if (kind === "revision") {
+            await sqlMany(env, [
+              { q: "UPDATE book_versions SET is_current=0 WHERE book_id=? AND id<>?", args: [v.book_id, vid] },
+              { q: "UPDATE book_versions SET is_current=1 WHERE id=?", args: [vid] },
+              { q: "UPDATE books SET r2_key=?, size=?, mode='single' WHERE id=?",
+                args: [v.r2_key, Number(v.size || 0), v.book_id] },
+            ]);
+          } else {
+            await sql(env, "UPDATE book_versions SET is_current=1 WHERE id=?", [vid]);
+            const curN = rowsToObjs(await sql(env,
+              "SELECT * FROM book_versions WHERE book_id=? AND is_current=1 AND kind<>'custom' ORDER BY version_no DESC",
+              [v.book_id]));
+            if (curN.length) {
+              await sql(env, "UPDATE books SET r2_key=?, size=?, mode=? WHERE id=?",
+                [curN[0].r2_key, Number(curN[0].size || 0), curN.length > 1 ? "multi" : "single", v.book_id]);
+            }
+          }
+          return j({ ok: true, restored: vid, kind }, 200, origin);
+        }
+
         /* 改版本名（上传后觉得名字不合适，不用重传重打） */
-        if (p.startsWith("/api/admin/versions/") && ["PATCH", "POST"].includes(req.method)) {
+        if (p.startsWith("/api/admin/versions/") && ["PATCH", "POST"].includes(req.method) && !p.endsWith("/restore")) {
           const id = Number(p.split("/").pop());
           if (!id) return j({ ok: false, error: "bad id" }, 400, origin);
           let b = {};
@@ -10240,7 +10659,7 @@ export default {
           const vers = rowsToObjs(await sql(env,
             `SELECT v.id,v.label,v.is_current FROM book_versions v
                JOIN books b ON b.id=v.book_id
-              WHERE v.book_id=? AND b.admin_id=? AND v.is_current=1 ORDER BY v.id`, [bkid, adminId]));
+              WHERE v.book_id=? AND b.admin_id=? AND v.is_current=1 AND v.kind<>'custom' ORDER BY v.id`, [bkid, adminId]));
           /* 人数必须取"这本书**应当**打标的所有人"= 分享范围（组/QQ）∪ files 里已有的人。
            * 以前只取 `SELECT DISTINCT qq FROM files` —— 那是"已经出过成品的人"，
            * 漏打的人根本不在集合里，缺口永远算成 0 → 页面显示"已打齐"（运营 229 人只出 200
@@ -10389,17 +10808,25 @@ export default {
           const wid = (url.searchParams.get("wid") || "").trim();
           if (!wid) return j({ ok: false, error: "请输入 watermark_id" }, 400, origin);
           const m = rowsToObjs(await sql(env,
-            `SELECT m.watermark_id,m.qq,m.book_id,m.batch_id,m.created_at,b.title
+            `SELECT m.watermark_id,m.qq,m.book_id,m.batch_id,m.created_at,m.version_id,b.title
                FROM wm_mapping m LEFT JOIN books b ON b.id=m.book_id
               WHERE m.watermark_id=? LIMIT 1`, [wid]))[0];
           if (!m) return j({ ok: false, error: "没有这个水印的记录" }, 404, origin);
-          // 当时用的母本：取"打标时间之前上传的、版本号最大的那一版"。
-          // 不能只按 created_at 排 —— 同一秒上传两版时排序不稳，会指到旧版。
-          const ver = rowsToObjs(await sql(env,
-            `SELECT version_no,label,r2_key,filename,created_at FROM book_versions
-              WHERE book_id=? AND created_at <= ?
-              ORDER BY version_no DESC LIMIT 1`,
-            [m.book_id, m.created_at]))[0] || null;
+          // 当时用的母本：有 version_id 直接用（定制版 C 必须指回定制母本）；
+          // 老记录没有则取"打标时间之前上传的、版本号最大的那一版"。
+          let ver = null;
+          if (m.version_id) {
+            ver = rowsToObjs(await sql(env,
+              `SELECT version_no,label,r2_key,filename,created_at FROM book_versions WHERE id=? LIMIT 1`,
+              [Number(m.version_id)]))[0] || null;
+          }
+          if (!ver) {
+            ver = rowsToObjs(await sql(env,
+              `SELECT version_no,label,r2_key,filename,created_at FROM book_versions
+                WHERE book_id=? AND created_at <= ?
+                ORDER BY version_no DESC LIMIT 1`,
+              [m.book_id, m.created_at]))[0] || null;
+          }
           return j({ ok: true, trace: { ...m, version: ver } }, 200, origin);
         }
 
@@ -10622,10 +11049,10 @@ export default {
                        JOIN (SELECT DISTINCT f2.book_id FROM files f2
                               WHERE f2.qq = cc.qq AND f2.admin_id = cc.admin_id) fb
                          ON fb.book_id = bv.book_id
-                      WHERE bv.is_current = 1) AS total_versions
+                      WHERE bv.is_current = 1 AND bv.kind<>'custom') AS total_versions
                FROM claim_codes cc
                LEFT JOIN files f ON f.qq = cc.qq AND f.admin_id = cc.admin_id
-               LEFT JOIN book_versions v ON v.id = f.version_id AND v.is_current = 1
+               LEFT JOIN book_versions v ON v.id = f.version_id AND v.is_current = 1 AND v.kind<>'custom'
                LEFT JOIN code_uses u ON u.code_id = cc.id AND u.version_id = f.version_id
               WHERE cc.admin_id=? AND (f.id IS NULL OR v.id IS NOT NULL)
               GROUP BY cc.id`, [adminId])).map((r) => [Number(r.code_id), r]));
@@ -10634,7 +11061,7 @@ export default {
           let bookAgg = null, bookTV = 0;
           if (scopeBook) {
             bookTV = Number(rowsToObjs(await sql(env,
-              "SELECT COUNT(*) AS n FROM book_versions WHERE book_id=? AND is_current=1",
+              "SELECT COUNT(*) AS n FROM book_versions WHERE book_id=? AND is_current=1 AND kind<>'custom'",
               [bookIdReq]))[0]?.n || 0);
             bookAgg = new Map(rowsToObjs(await sql(env,
               `SELECT cc.id AS code_id,
@@ -10642,7 +11069,7 @@ export default {
                       MIN(cc.max_uses - IFNULL(u.uses,0)) AS min_left_b,
                       COUNT(DISTINCT CASE WHEN f.id IS NOT NULL THEN bv.id END) AS ready_b
                  FROM claim_codes cc
-                 JOIN book_versions bv ON bv.book_id=? AND bv.is_current=1
+                 JOIN book_versions bv ON bv.book_id=? AND bv.is_current=1 AND bv.kind<>'custom'
                  LEFT JOIN code_uses u ON u.code_id=cc.id AND u.version_id=bv.id
                  LEFT JOIN files f ON f.admin_id=cc.admin_id AND f.qq=cc.qq
                        AND f.version_id=bv.id
@@ -10769,7 +11196,7 @@ export default {
               `SELECT cc.qq AS qq, SUM(IFNULL(u.uses,0)) AS used_b
                  FROM claim_codes cc
                  JOIN code_uses u ON u.code_id = cc.id
-                 JOIN book_versions bv ON bv.id = u.version_id AND bv.is_current = 1
+                 JOIN book_versions bv ON bv.id = u.version_id AND bv.is_current = 1 AND bv.kind<>'custom'
                 WHERE cc.admin_id=? AND bv.book_id=? AND cc.qq IN (${ph})
                 GROUP BY cc.qq`, [adminId, Number(scopeBook.id), ...qqList]));
             for (const x of um) usedMap.set(String(x.qq), Number(x.used_b || 0));
@@ -10777,7 +11204,7 @@ export default {
             const readyMap = new Map();
             const rm = rowsToObjs(await sql(env,
               `SELECT f.qq AS qq, COUNT(DISTINCT f.version_id) AS rv
-                 FROM files f JOIN book_versions bv ON bv.id=f.version_id AND bv.is_current=1
+                 FROM files f JOIN book_versions bv ON bv.id=f.version_id AND bv.is_current=1 AND bv.kind<>'custom'
                 WHERE f.admin_id=? AND f.book_id=? AND f.qq IN (${ph})
                 GROUP BY f.qq`, [adminId, Number(scopeBook.id), ...qqList]));
             for (const x of rm) readyMap.set(String(x.qq), Number(x.rv || 0));
@@ -11134,6 +11561,109 @@ export default {
           return j({ ok: true, deleted: dead.length, freed }, 200, origin);
         }
 
+        /* ---------- 2026-12-26：按人发书 → 发网盘：候选书（普通可分享书 + 当前生效的定制书） ---------- */
+        if (p === "/api/admin/qq/netdisk-books" && req.method === "GET") {
+          const qq = String(url.searchParams.get("qq") || "").trim();
+          if (!/^\d{5,12}$/.test(qq)) return j({ ok: false, error: "填 5~12 位 QQ 号" }, 400, origin);
+          const gs = rowsToObjs(await sql(env,
+            `SELECT DISTINCT g.id, g.name FROM recipients r
+               JOIN group_members gm ON gm.recipient_id = r.id
+               JOIN groups g ON g.id = gm.group_id
+              WHERE r.admin_id=? AND r.qq=? ORDER BY g.sort, g.id`, [adminId, qq]));
+          const myGids = new Set(gs.map((g) => Number(g.id)));
+          const gnames = gs.map((g) => String(g.name || "").trim()).filter(Boolean);
+          const bks = rowsToObjs(await sql(env,
+            `SELECT id, title, share_status, share_scope,
+                    (share_status='open'
+                     AND (share_open_at IS NULL OR share_open_at <= datetime('now'))
+                     AND (share_close_at IS NULL OR share_close_at > datetime('now'))) AS is_open
+               FROM books WHERE admin_id=? ORDER BY id`, [adminId]));
+          const books = bks.filter((b) => {
+            const title = String(b.title || "");
+            let sc = null;
+            try { sc = b.share_scope ? JSON.parse(b.share_scope) : null; } catch (_) { sc = null; }
+            if (sc) {
+              const sgs = (sc.groups || []).map(Number).filter(Boolean);
+              if (sgs.some((id) => myGids.has(id))) return true;
+              if ((sc.qqs || []).map(String).indexOf(qq) >= 0) return true;
+            }
+            return gnames.some((n) => n === title || n.indexOf(title) >= 0 || (title && title.indexOf(n) >= 0));
+          }).map((b) => ({ id: Number(b.id), title: String(b.title || ""), open: Number(b.is_open) === 1 }));
+          /* 定制书：只要当前生效（is_current=1）的 custom 版本就列出来，供运营手动勾选给指定 QQ */
+          const cvs = rowsToObjs(await sql(env,
+            `SELECT v.id AS version_id, v.book_id, v.version_no, v.label, v.filename, v.size, b.title AS book_title
+               FROM book_versions v JOIN books b ON b.id=v.book_id
+              WHERE b.admin_id=? AND v.kind='custom' AND v.is_current=1
+              ORDER BY v.book_id, v.version_no`, [adminId]));
+          const customs = cvs.map((v) => ({
+            book_id: Number(v.book_id), book_title: String(v.book_title || ""),
+            version_id: Number(v.version_id), version_no: Number(v.version_no || 0),
+            label: String(v.label || ""), filename: String(v.filename || ""), size: Number(v.size || 0),
+          }));
+          return j({ ok: true, qq,
+                     groups: gs.map((g) => ({ id: Number(g.id), name: String(g.name) })),
+                     books, customs }, 200, origin);
+        }
+
+        /* ---------- 2026-12-26：定制版 C 生成（Actions 内打标 + 直传蓝奏，不写 R2 成品） ---------- */
+        if (p === "/api/admin/netdisk/custom" && req.method === "POST") {
+          await ensureNetdisk(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const bookId = Number(b.book_id || 0);
+          const vid = Number(b.version_id || 0);
+          const qq = String(b.qq || "").trim();
+          if (!bookId || !vid || !qq) return j({ ok: false, error: "缺 book_id / version_id / qq" }, 400, origin);
+          if (!/^\d{5,12}$/.test(qq)) return j({ ok: false, error: "填 5~12 位 QQ 号" }, 400, origin);
+          const v = rowsToObjs(await sql(env,
+            `SELECT v.id, v.version_no, v.label, v.filename, v.size, v.is_current, v.kind, b.title AS book_title
+               FROM book_versions v JOIN books b ON b.id=v.book_id
+              WHERE v.id=? AND v.book_id=? AND b.admin_id=?`, [vid, bookId, adminId]))[0];
+          if (!v || String(v.kind || "") !== "custom") {
+            return j({ ok: false, error: "这不是这本书的定制版" }, 404, origin);
+          }
+          if (Number(v.is_current) !== 1) {
+            return j({ ok: false, code: "CUSTOM_ARCHIVED",
+                       error: "这是历史定制版（对应母本已归档），不参与发放" }, 409, origin);
+          }
+          const nowStr = new Date().toISOString().slice(0, 19).replace("T", " ");
+          const cur = rowsToObjs(await sql(env,
+            `SELECT * FROM netdisk_shares WHERE admin_id=? AND book_id=? AND qq=? AND version_id=?
+               AND IFNULL(kind,'normal')='custom'
+               AND status IN ('pending','ready','deleting') ORDER BY created_at DESC LIMIT 1`,
+            [adminId, bookId, qq, vid]))[0];
+          if (cur && cur.status === "ready" && cur.share_url &&
+              (!cur.expires_at || String(cur.expires_at) > nowStr)) {
+            return j({ ok: true, id: cur.id, status: "ready", share_url: cur.share_url,
+                       share_pwd: cur.share_pwd, expires_at: cur.expires_at, reused: true }, 200, origin);
+          }
+          if (cur && cur.status === "pending") {
+            const ts = String(cur.updated_at || cur.created_at || "").replace(" ", "T") + "Z";
+            const age = Date.now() - new Date(ts).getTime();
+            if (Number.isFinite(age) && age > 120 * 1000) {
+              await sql(env, "UPDATE netdisk_shares SET updated_at=datetime('now'), error=NULL WHERE id=?", [cur.id]);
+              const cb = await makeToken(env, "netdisk", cur.id, 1800);
+              await dispatchCustomWm(env, cur.id, cb);
+            }
+            return j({ ok: true, id: cur.id, status: "pending" }, 200, origin);
+          }
+          const id = crypto.randomUUID();
+          const fname = String(v.filename || ((v.label || "定制") + ".epub"));
+          await sql(env,
+            `INSERT INTO netdisk_shares(id,admin_id,book_id,qq,version_id,filename,size,provider,status,kind,created_at,updated_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+            [id, adminId, bookId, qq, vid, fname, Number(v.size || 0), "lanzou", "pending", "custom", nowStr, nowStr]);
+          const cb = await makeToken(env, "netdisk", id, 1800);
+          const d = await dispatchCustomWm(env, id, cb);
+          if (!d.ok) {
+            await sql(env,
+              "UPDATE netdisk_shares SET status='failed', error=?, updated_at=datetime('now') WHERE id=?",
+              [`custom dispatch ${d.status}${d.body ? ": " + d.body : ""}`, id]);
+            return j({ ok: false, id, error: "触发 GitHub Actions 失败：" + (d.body || d.status) }, 502, origin);
+          }
+          return j({ ok: true, id, status: "pending" }, 200, origin);
+        }
+
         /* ---------- 网盘备用链接：生成 / 列表 / 删除 ---------- */
         if (p === "/api/admin/netdisk/share" && req.method === "POST") {
           await ensureNetdisk(env);
@@ -11145,6 +11675,7 @@ export default {
           const nowStr = new Date().toISOString().slice(0, 19).replace("T", " ");
           const cur = rowsToObjs(await sql(env,
             `SELECT * FROM netdisk_shares WHERE admin_id=? AND book_id=? AND qq=?
+               AND IFNULL(kind,'normal')='normal'
                AND status IN ('pending','ready','deleting') ORDER BY created_at DESC LIMIT 1`,
             [adminId, bookId, qq]))[0];
           if (cur && cur.status === "ready" && cur.share_url &&
@@ -11196,8 +11727,10 @@ export default {
           await ensureNetdisk(env);
           const bkid = Number(url.searchParams.get("book_id") || 0);
           const rows = rowsToObjs(await sql(env,
-            `SELECT s.*, b.title AS book_title FROM netdisk_shares s
+            `SELECT s.*, b.title AS book_title, v.label AS version_label, v.kind AS version_kind
+               FROM netdisk_shares s
                LEFT JOIN books b ON b.id = s.book_id
+               LEFT JOIN book_versions v ON v.id = s.version_id
               WHERE s.admin_id=? ${bkid ? "AND s.book_id=?" : ""}
               ORDER BY s.created_at DESC LIMIT 200`,
             bkid ? [adminId, bkid] : [adminId]));
@@ -12508,13 +13041,17 @@ export default {
            * 每版一个批次（引擎一次只吃一份母本），入口一次提交、结果按版列出。 */
           const vs = b.version_id
             ? rowsToObjs(await sql(env,
-                `SELECT id,version_no,label FROM book_versions WHERE id=? AND book_id=?`,
+                `SELECT id,version_no,label,kind FROM book_versions WHERE id=? AND book_id=?`,
                 [Number(b.version_id), bookId]))
             : rowsToObjs(await sql(env,
-                `SELECT id,version_no,label FROM book_versions
-                  WHERE book_id=? AND is_current=1 ORDER BY version_no`, [bookId]));
+                `SELECT id,version_no,label,kind FROM book_versions
+                  WHERE book_id=? AND is_current=1 AND kind<>'custom' ORDER BY version_no`, [bookId]));
           if (b.version_id && !vs.length) {
             return j({ ok: false, error: "指定的版本不属于这本书" }, 400, origin);
+          }
+          if (b.version_id && vs[0] && vs[0].kind === "custom") {
+            return j({ ok: false, code: "CUSTOM_VERSION",
+                       error: "定制版不参与试打，请到「按人发书 → 发网盘」发放" }, 400, origin);
           }
           const planVers = vs.length
             ? vs.map((v) => ({ id: Number(v.id), no: Number(v.version_no),
@@ -12587,13 +13124,17 @@ export default {
          * 前端按 plan_id 汇总，阅感仍是"一次提交"。 */
         const verRows = b.version_id
           ? rowsToObjs(await sql(env,
-              `SELECT id,version_no,label FROM book_versions WHERE id=? AND book_id=?`,
+              `SELECT id,version_no,label,kind FROM book_versions WHERE id=? AND book_id=?`,
               [Number(b.version_id), bookId]))
           : rowsToObjs(await sql(env,
-              `SELECT id,version_no,label FROM book_versions
-                WHERE book_id=? AND is_current=1 ORDER BY version_no`, [bookId]));
+              `SELECT id,version_no,label,kind FROM book_versions
+                WHERE book_id=? AND is_current=1 AND kind<>'custom' ORDER BY version_no`, [bookId]));
         if (b.version_id && !verRows.length) {
           return j({ ok: false, error: "指定的版本不属于这本书" }, 400, origin);
+        }
+        if (b.version_id && verRows[0] && verRows[0].kind === "custom") {
+          return j({ ok: false, code: "CUSTOM_VERSION",
+                     error: "定制版不参与普通批量打标，请到「按人发书 → 发网盘」发放" }, 400, origin);
         }
         const planVers = verRows.length
           ? verRows.map((v) => ({ id: Number(v.id), no: Number(v.version_no),
@@ -12838,7 +13379,7 @@ export default {
            * 之前一律挂 is_current=1：批次打的是 v1，回调时当前版已变 v2 ⇒
            * 读者领"手机版"下到的其实是 v1 打的书，次数还扣在 v2 账上。 */
           const curV0 = rowsToObjs(await sql(env,
-            "SELECT id FROM book_versions WHERE book_id=? AND is_current=1 LIMIT 1",
+            "SELECT id FROM book_versions WHERE book_id=? AND is_current=1 AND kind<>'custom' LIMIT 1",
             [b2.book_id]))[0];
           const useVer = b2.version_id ? Number(b2.version_id)
                                        : (curV0 ? Number(curV0.id) : null);
@@ -12891,7 +13432,7 @@ export default {
             const b2 = rowsToObjs(await sql(env,
               "SELECT admin_id,book_id FROM wm_batches WHERE id=?", [b.batch_id]))[0];
             const curV2 = rowsToObjs(await sql(env,
-              "SELECT id FROM book_versions WHERE book_id=? AND is_current=1 LIMIT 1",
+              "SELECT id FROM book_versions WHERE book_id=? AND is_current=1 AND kind<>'custom' LIMIT 1",
               [b2.book_id]))[0];
             await sqlRetry(env,
               `INSERT INTO files(admin_id,qq,book_id,batch_id,r2_key,token,watermark_id,version_id)
@@ -13239,7 +13780,7 @@ export default {
              LEFT JOIN code_uses u ON u.code_id = ? AND u.version_id = v.id
             /* is_current=1 是关键：revision 被替换掉的旧版 is_current=0，
                否则"替换旧版"之后读者仍能拿到旧版，且下载次数按版本翻倍 */
-            WHERE v.book_id = ? AND v.is_current = 1
+            WHERE v.book_id = ? AND v.is_current = 1 AND v.kind<>'custom'
             ORDER BY v.version_no`,
           [qq, adminId, codeRow ? codeRow.id : 0, bookId]));
 
@@ -13669,7 +14210,7 @@ export default {
              LEFT JOIN files f ON f.book_id=v.book_id AND f.version_id=v.id
                               AND f.qq=? AND f.admin_id=?
              LEFT JOIN code_uses u ON u.code_id=? AND u.version_id=v.id
-            WHERE v.book_id=? AND v.is_current=1
+            WHERE v.book_id=? AND v.is_current=1 AND v.kind<>'custom'
             ORDER BY v.version_no`,
           [sl.qq, Number(sl.admin_id) || 1, sl.code_id, sl.book_id]));
 
@@ -13841,6 +14382,38 @@ export default {
         const row = rowsToObjs(await sql(env, "SELECT * FROM netdisk_shares WHERE id=?", [id]))[0];
         if (!row) return j({ ok: false, error: "not found" }, 404, origin);
         const bk = rowsToObjs(await sql(env, "SELECT title FROM books WHERE id=?", [row.book_id]))[0] || {};
+        /* 2026-12-26：定制版 C 任务 —— 不返回成品下载地址，返回定制母本地址 + 水印引擎凭据；
+         * Actions 在同一 run 内打标后直传蓝奏（不写 R2）。 */
+        if (String(row.kind || "") === "custom") {
+          let rids = [];
+          try {
+            const vs0 = row.versions ? JSON.parse(row.versions) : [];
+            rids = (vs0 || []).map((v) => String(v && v.remote_id || "")).filter(Boolean);
+          } catch (_) { rids = []; }
+          if (!rids.length && row.remote_id) rids = [String(row.remote_id)];
+          const ver = rowsToObjs(await sql(env,
+            "SELECT * FROM book_versions WHERE id=? AND book_id=?",
+            [row.version_id, row.book_id]))[0] || null;
+          let motherUrl = "";
+          if (row.status === "pending" && ver && ver.r2_key) {
+            const tk = await makeToken(env, "netdiskdl", ver.r2_key, 1800);
+            motherUrl = `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(ver.r2_key)}&t=${encodeURIComponent(tk)}&nd=1`;
+          }
+          return j({ ok: true, id: row.id, kind: "custom", status: row.status,
+                     filename: ver && ver.filename ? ver.filename : (row.filename || "custom.epub"),
+                     size: Number((ver && ver.size) || row.size || 0),
+                     book_id: row.book_id, qq: row.qq,
+                     book_title: String(bk.title || ""),
+                     version_id: row.version_id ? Number(row.version_id) : null,
+                     version_label: ver ? String(ver.label || "") : "",
+                     mode: url.searchParams.get("mode") || "upload",
+                     remote_id: row.remote_id || "", remote_ids: rids,
+                     mother_url: motherUrl, download_url: motherUrl,
+                     files: [], r2_key: "", provider: row.provider || "lanzou",
+                     share_url: row.share_url || "",
+                     creds: { server_secret: env.POC_SERVER_SECRET || "",
+                              db_key: env.POC_DB_KEY || "" } }, 200, origin);
+        }
         let files = [];
         if (row.status === "pending") {
           /* 这本书这个人的全部当前版本成品（多版本：手机版/Kindle 等都要传）。
@@ -13947,6 +14520,30 @@ export default {
                   versions=?, expires_at=?, error=NULL, updated_at=datetime('now') WHERE id=?`,
           [mainUrl.slice(0, 500), String(b.share_pwd || "").slice(0, 20),
            dirId.slice(0, 100), JSON.stringify(versions).slice(0, 4000), exp, id]);
+        /* 2026-12-26 定制版 C：没有 files 行（成品不入 R2），但水印映射必须落库，溯源才能解出。 */
+        if (String(row.kind || "") === "custom") {
+          let mrecs = Array.isArray(b.records) ? b.records : [];
+          if (!mrecs.length && b.watermark_id) {
+            mrecs = [{ watermark_id: b.watermark_id, qq: row.qq, keys: b.keys || {} }];
+          }
+          for (const r of mrecs) {
+            if (!r || !r.watermark_id) continue;
+            const k = r.keys || {};
+            await sqlRetry(env,
+              `INSERT INTO wm_mapping(watermark_id,admin_id,qq,book_id,batch_id,
+                                      chaos_seed,chaos_mu,css_key,lsb_key,version_id)
+               VALUES(?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(watermark_id) DO UPDATE SET
+                 chaos_seed=excluded.chaos_seed, chaos_mu=excluded.chaos_mu,
+                 css_key=excluded.css_key, lsb_key=excluded.lsb_key,
+                 version_id=excluded.version_id`,
+              [String(r.watermark_id), row.admin_id, String(r.qq || row.qq), row.book_id,
+               null,
+               k.chaos_seed ?? null, k.chaos_mu ?? null,
+               k.css_key ?? null, k.lsb_key ?? null,
+               row.version_id ? Number(row.version_id) : null]);
+          }
+        }
         return j({ ok: true, status: "ready", expires_at: exp, versions: versions.length }, 200, origin);
       }
       if (p === "/api/netdisk/health" && req.method === "POST") {
