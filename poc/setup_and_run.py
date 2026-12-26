@@ -483,6 +483,8 @@ SYNC_FILES = [
     ("poc/trace_post.py", "trace_post.py"),                 # 结果回写
     (".github/workflows/netdisk.yml", "netdisk.yml"),       # 网盘备用链接（蓝奏云）
     ("poc/netdisk_lanzou.py", "netdisk_lanzou.py"),         # 网盘上传/删除脚本
+    (".github/workflows/custom_wm.yml", "custom_wm.yml"),   # 定制版 C：同 run 打标+直传蓝奏
+    ("poc/custom_wm.py", "custom_wm.py"),                   # 定制版 C 脚本
 ]
 
 
