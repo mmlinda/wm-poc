@@ -1,0 +1,31 @@
+name: backup
+
+# 每日自动备份：调用 Worker /internal/backup/run，把数据库全表快照写入 R2 backups/（保留最近 14 份）。
+# 配合管理端「系统信息 → 备份与恢复」查看最近成功时间、下载快照做恢复演练。
+on:
+  schedule:
+    - cron: "30 19 * * *"      # 北京时间 03:30
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: 触发备份
+        env:
+          TOKEN: ${{ secrets.WATCHDOG_TOKEN }}
+          WORKER: ${{ vars.WORKER_URL || 'https://xiuxiu.0668899.xyz' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TOKEN:-}" ]; then
+            echo "::error title=缺 WATCHDOG_TOKEN::仓库 Secrets 里没有 WATCHDOG_TOKEN"; exit 1
+          fi
+          code=$(curl -sS -o /tmp/out.json -w '%{http_code}' -X POST \
+            -H "Content-Type: application/json" -H "X-Watchdog-Token: ${TOKEN}" \
+            "${WORKER}/internal/backup/run")
+          echo "HTTP ${code}"; cat /tmp/out.json; echo
+          [ "${code}" = "200" ]
