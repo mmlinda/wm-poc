@@ -146,7 +146,7 @@ CREATE TABLE IF NOT EXISTS book_versions (
   filename    TEXT DEFAULT '',
   size        INTEGER DEFAULT 0,
   is_current  INTEGER NOT NULL DEFAULT 0,
-  kind TEXT NOT NULL DEFAULT 'revision',          -- revision=替换旧版 | variant=另一格式并存
+  kind TEXT NOT NULL DEFAULT 'revision',          -- revision=替换旧版 | variant=另一格式并存 | custom=定制版C（只走按人发书-发网盘）
   note        TEXT DEFAULT '',
   created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -467,6 +467,7 @@ CREATE TABLE IF NOT EXISTS netdisk_shares (
   expires_at TEXT,
   status TEXT DEFAULT 'pending',
   error TEXT,
+  kind TEXT DEFAULT 'normal',                     -- normal=普通书(A/B 成品走 R2) | custom=定制版C(同 run 打标直传蓝奏)
   created_at TEXT,
   updated_at TEXT
 );
