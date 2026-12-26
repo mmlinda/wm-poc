@@ -1,0 +1,62 @@
+# 定制版 C：同一 Actions 内跑水印引擎 + 直传蓝奏（不写 R2 成品）
+# 触发：发码中心 → 按人发书 → 发网盘 → 勾选定制书 → Worker dispatch 本 workflow
+# Secrets：ENGINE_PAT（私有引擎）、LANZOU_COOKIE（蓝奏 Cookie）
+name: custom-wm
+
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: "netdisk_shares.id（kind=custom）"
+        required: true
+        default: ""
+      cb:
+        description: "回调令牌（Worker 签发，scope=netdisk）"
+        required: true
+        default: ""
+      worker:
+        description: "Worker 基址"
+        required: true
+        default: ""
+
+concurrency:
+  group: custom-wm-${{ inputs.id }}
+  cancel-in-progress: false
+
+jobs:
+  custom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取私有引擎
+        env:
+          ENGINE_PAT: ${{ secrets.ENGINE_PAT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ENGINE_PAT:-}" ]; then
+            echo "::error title=缺 ENGINE_PAT::仓库 Secrets 里没有 ENGINE_PAT，无法拉私有引擎"
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${ENGINE_PAT}@github.com/mmlinda/wm-engine.git" /tmp/wm-engine
+          mkdir -p wm-portal
+          rm -rf wm-portal/tool
+          cp -r /tmp/wm-engine/tool wm-portal/tool
+          test -f wm-portal/tool/generate_and_send.py
+          echo "引擎已就位"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 安装 numpy/Pillow/requests/lanzou-api
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy>=1.26,<3" "pillow>=10.4" requests lanzou-api
+          python -c "import numpy, PIL, requests; print('deps ok', numpy.__version__)"
+      - name: 打标并直传蓝奏
+        env:
+          ND_WORKER: ${{ inputs.worker }}
+          ND_ID: ${{ inputs.id }}
+          ND_CB: ${{ inputs.cb }}
+          LANZOU_COOKIE: ${{ secrets.LANZOU_COOKIE }}
+          ENGINE_DIR: ${{ github.workspace }}/wm-portal/tool
+        run: python poc/custom_wm.py
