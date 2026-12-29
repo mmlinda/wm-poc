@@ -485,6 +485,9 @@ SYNC_FILES = [
     ("poc/netdisk_lanzou.py", "netdisk_lanzou.py"),         # 网盘上传/删除脚本
     (".github/workflows/custom_wm.yml", "custom_wm.yml"),   # 定制版 C：同 run 打标+直传蓝奏
     ("poc/custom_wm.py", "custom_wm.py"),                   # 定制版 C 脚本
+    (".github/workflows/backup.yml", "backup.yml"),         # 每日自动备份（Turso 快照 → R2）
+    (".github/workflows/b2_archive.yml", "b2_archive.yml"), # 阶段 1 冷归档（R2 → B2）
+    ("poc/b2_archive.py", "b2_archive.py"),                 # 冷归档执行脚本
 ]
 
 
@@ -778,6 +781,11 @@ def deploy_worker(env_, name="wm-poc"):
         # 单图溯源里"老通道"逐条试密钥很慢，给个硬预算，别让一单跑十分钟
         # 0 = 不熔断：溯源低频但关键，宁可跑十几分钟也要穷举完（2026-11-29 决定）
         "IMG_DECODE_SECONDS": env_.get("IMG_DECODE_SECONDS") or "0",
+        # 2026-12-30 阶段 1：B2 冷归档（endpoint/region/bucket 与账号 ID 非密钥，放普通变量）
+        "B2_ENDPOINT": env_.get("B2_ENDPOINT") or "",
+        "B2_REGION": env_.get("B2_REGION") or "us-east-005",
+        "B2_BUCKET": env_.get("B2_BUCKET") or "",
+        "CF_ACCOUNT_ID": env_.get("CF_ACCOUNT_ID") or "",
     }
     for k, v in extra_vars.items():
         bindings.append({"type": "plain_text", "name": k, "text": str(v)})
@@ -816,6 +824,13 @@ def deploy_worker(env_, name="wm-poc"):
         "SMTP2GO_API_KEY": env_.get("SMTP2GO_API_KEY", ""),
         # 2026-12-19 蓝奏云 Cookie（网盘备用链接；体检也用它测存活）
         "LANZOU_COOKIE": env_.get("LANZOU_COOKIE", ""),
+        # 2026-12-29 数据库备份加密密钥（AES-256-GCM；未配置则 Worker 拒绝生成明文备份）
+        "BACKUP_ENC_KEY": env_.get("BACKUP_ENC_KEY", ""),
+        # 2026-12-30 B2 冷归档（Worker 侧只用于 HEAD 校验/删除/回源；上传在 Actions）
+        "B2_KEY_ID": env_.get("B2_KEY_ID", ""),
+        "B2_APP_KEY": env_.get("B2_APP_KEY", ""),
+        # 2026-12-30 R2 流量趋势（GraphQL Analytics，仅服务端使用，不下发前端）
+        "CF_API_TOKEN": env_.get("CF_API_TOKEN", ""),
     }
     failed = []
     for k, v in secrets.items():
@@ -872,7 +887,7 @@ def deploy_worker(env_, name="wm-poc"):
 SECRET_KEYS = {"TURSO_TOKEN", "GH_PAT", "R2_AK", "R2_SK", "CF_API_TOKEN", "WATCHDOG_TOKEN",
                "CB_SECRET", "DL_SECRET", "POC_SERVER_SECRET", "POC_DB_KEY", "ADMIN_PASS",
                "RESEND_API_KEY", "BREVO_API_KEY", "SENDPULSE_SECRET", "SENDPULSE_API_KEY",
-               "SMTP2GO_API_KEY", "LANZOU_COOKIE"}
+               "SMTP2GO_API_KEY", "LANZOU_COOKIE", "BACKUP_ENC_KEY", "B2_KEY_ID", "B2_APP_KEY"}
 # 影响 Worker 行为的配置项：任何一个变了就必须重新部署，否则"我明明改了配额却没用"
 DEPLOY_KEYS = ["PUBLIC_HOST", "R2_QUOTA_LIMIT", "RETENTION_HOURS", "ALERT_WEBHOOK", "ALLOW_INJECT",
                "WATCHDOG_TOKEN", "CB_SECRET", "DL_SECRET", "GH_REPO", "WF_FILE", "TRACE_WF", "GH_REF",
@@ -882,7 +897,9 @@ DEPLOY_KEYS = ["PUBLIC_HOST", "R2_QUOTA_LIMIT", "RETENTION_HOURS", "ALERT_WEBHOO
                "SENDPULSE_ID", "SENDPULSE_SECRET", "SENDPULSE_API_KEY", "SENDPULSE_FROM",
                "SMTP2GO_API_KEY", "SMTP2GO_FROM", "MAIL_MOCK", "MAIL_LIMITS",
                "OTP_PER_DAY", "OTP_TTL_MIN", "OTP_COOLDOWN_SEC", "OTP_PER_IP_DAY",
-               "OTP_PER_BOOK_DAY", "IP_SALT"]
+               "OTP_PER_BOOK_DAY", "IP_SALT", "BACKUP_ENC_KEY",
+               "B2_ENDPOINT", "B2_REGION", "B2_BUCKET", "B2_KEY_ID", "B2_APP_KEY",
+               "CF_ACCOUNT_ID", "CF_API_TOKEN"]
 
 
 def deploy_sig(env_):
@@ -908,7 +925,8 @@ ALL_KEYS = ["TURSO_URL", "TURSO_TOKEN", "GH_REPO", "GH_PAT", "WF_FILE", "TRACE_W
             "OTP_PER_BOOK_DAY", "IP_SALT", "UI_CODES_V2",   # 发码中心 v2 灰度：0=退回旧两面板
             "CB_SECRET", "DL_SECRET", "POC_SERVER_SECRET", "POC_DB_KEY",
             # 管理员口令 + 领取是否强制取件码：也是"改了必须重部署"的项
-            "ADMIN_PASS", "CLAIM_REQUIRE_CODE", "UI_CODES_V2"]
+            "ADMIN_PASS", "CLAIM_REQUIRE_CODE", "UI_CODES_V2", "BACKUP_ENC_KEY",
+            "B2_ENDPOINT", "B2_REGION", "B2_BUCKET", "B2_KEY_ID", "B2_APP_KEY"]
 
 
 def load_env():
