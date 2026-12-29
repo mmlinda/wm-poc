@@ -1,0 +1,68 @@
+# 阶段 1 冷归档：R2 成品 -> B2（先上传校验，再由 Worker 删 R2）
+# 自动：每日 03:20 北京时间跑一次（按每本书 N 天 / 全局设置挑候选）
+# 手动：管理端「归档与重打」或书籍管理「立即归档」触发，传 book_ids / file_ids / retry_failed
+name: b2-archive
+
+on:
+  schedule:
+    - cron: "20 19 * * *"      # 北京时间 03:20
+  workflow_dispatch:
+    inputs:
+      worker:
+        description: "Worker 基址（留空用仓库变量 WORKER_URL 或正式域名）"
+        required: false
+        default: ""
+      manual:
+        description: "1=管理端手动立即归档（不受 N 天限制）"
+        required: false
+        default: "0"
+      book_ids:
+        description: "指定书 id（逗号分隔）"
+        required: false
+        default: ""
+      file_ids:
+        description: "指定 files.id（逗号分隔）"
+        required: false
+        default: ""
+      retry_failed:
+        description: "1=只重试 failed 的归档记录"
+        required: false
+        default: "0"
+      limit:
+        description: "本次最多处理的文件数"
+        required: false
+        default: "200"
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 安装依赖
+        run: python -m pip install --upgrade pip requests
+      - name: 执行冷归档
+        env:
+          WORKER: ${{ inputs.worker || vars.WORKER_URL || 'https://xiuxiu.0668899.xyz' }}
+          WATCHDOG_TOKEN: ${{ secrets.WATCHDOG_TOKEN }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_AK: ${{ secrets.R2_AK }}
+          R2_SK: ${{ secrets.R2_SK }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+          B2_REGION: ${{ secrets.B2_REGION }}
+          B2_BUCKET: ${{ secrets.B2_BUCKET }}
+          B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          B2_APP_KEY: ${{ secrets.B2_APP_KEY }}
+          MANUAL: ${{ inputs.manual || '0' }}
+          BOOK_IDS: ${{ inputs.book_ids || '' }}
+          FILE_IDS: ${{ inputs.file_ids || '' }}
+          RETRY_FAILED: ${{ inputs.retry_failed || '0' }}
+          LIMIT: ${{ inputs.limit || '200' }}
+        run: python poc/b2_archive.py
