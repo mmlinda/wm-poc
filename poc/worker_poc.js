@@ -1537,7 +1537,7 @@ async function archivePlan(env, opt) {
     "v.is_current=1", "v.kind<>'custom'",
     "f.r2_key<>''",
     "b.archive_mode<>'off'",
-    "(fa.state IS NULL OR fa.state='failed' OR fa.r2_key<>f.r2_key)",
+    "(fa.state IS NULL OR fa.state='failed' OR fa.r2_key<>f.r2_key OR (fa.state IN ('pending','uploaded','verified') AND fa.updated_at <= datetime('now','-30 minutes')))",
     "NOT EXISTS (SELECT 1 FROM wm_batches wb WHERE wb.book_id=f.book_id AND wb.status IN ('queued','running'))",
     "NOT EXISTS (SELECT 1 FROM regen_tasks rt WHERE rt.admin_id=f.admin_id AND rt.book_id=f.book_id AND rt.qq=f.qq AND rt.status IN ('queued','running'))",
   ];
@@ -1645,44 +1645,66 @@ async function archiveRollingPurge(env) {
   await saveArchCfg(env, { b2_usage_bytes: used, b2_usage_at: new Date().toISOString().slice(0, 19).replace("T", " ") });
   return { ok: true, purged, freed, failed, used };
 }
+async function r2ListPrefix(env, prefix) {
+  const out = {};
+  let cursor = null, guard = 0;
+  do {
+    const r = await env.BUCKET.list({ limit: 1000, prefix: prefix || "", cursor: cursor || undefined });
+    for (const o of (r.objects || [])) out[String(o.key)] = Number(o.size || 0);
+    cursor = r.truncated ? r.cursor : null;
+    guard++;
+  } while (cursor && guard < 30);
+  return out;
+}
 async function oldVersionPurge(env) {
   await ensureArchive(env);
   const rows = rowsToObjs(await sql(env,
-    `SELECT f.id, f.r2_key, f.size, fa.b2_key, fa.state AS fa_state
+    `SELECT f.id, f.book_id, f.version_id, f.r2_key, f.size, fa.b2_key, fa.state AS fa_state
        FROM files f
        JOIN book_versions v ON v.id=f.version_id
        LEFT JOIN file_archive fa ON fa.file_id=f.id
       WHERE f.admin_id=1 AND v.is_current=0 AND f.r2_key<>''
         AND (fa.file_id IS NULL OR fa.state<>'purged' OR IFNULL(fa.purge_reason,'')<>'old_version')
-      ORDER BY f.id LIMIT 500`));
-  let purged = 0, freed = 0, failed = 0;
-  for (const r of rows) {
-    try {
-      let exists = false;
-      try { exists = !!(await env.BUCKET.head(r.r2_key)); } catch (_) { exists = false; }
-      if (exists) await env.BUCKET.delete(r.r2_key);
-      if (r.b2_key && b2Ready(env)) {
-        const d = await b2Delete(env, r.b2_key);
-        if (!d.ok) { failed++; continue; }
-      }
-      const sz = Number(r.size || 0);
-      if (exists) {
-        await sql(env,
-          "UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-1), updated_at=datetime('now') WHERE id=1",
-          [sz]);
-        freed += sz;
-      }
-      await sql(env, "DELETE FROM file_archive WHERE r2_key=? AND file_id<>?", [String(r.r2_key || ""), Number(r.id)]);
-      await sql(env,
-        `INSERT INTO file_archive(file_id,book_id,version_id,r2_key,b2_key,bytes,state,purged_at,purge_reason,created_at,updated_at)
-         SELECT f.id,f.book_id,f.version_id,f.r2_key,'',f.size,'purged',datetime('now'),'old_version',datetime('now'),datetime('now')
-           FROM files f WHERE f.id=?
-         ON CONFLICT(file_id) DO UPDATE SET state='purged', purged_at=datetime('now'),
-           purge_reason='old_version', b2_key='', updated_at=datetime('now')`, [Number(r.id)]);
-      purged++;
-    } catch (_) { failed++; }
+      ORDER BY f.id LIMIT 200`));
+  if (!rows.length) return { ok: true, purged: 0, freed: 0, failed: 0 };
+  const idx = await r2ListPrefix(env, "out/");
+  const existing = rows.filter((r) => Object.prototype.hasOwnProperty.call(idx, String(r.r2_key)));
+  const keys = existing.map((r) => String(r.r2_key));
+  let failed = 0;
+  if (keys.length) {
+    try { await env.BUCKET.delete(keys); } catch (_) { failed += keys.length; }
   }
-  return { ok: true, purged, freed, failed };
+  const freed = existing.reduce((a, r) => a + Number(idx[String(r.r2_key)] || r.size || 0), 0);
+  /* 历史版本正常不会被归档；万一有旧 B2 记录，一并删除并冲减 B2 账本 */
+  let b2Freed = 0;
+  for (const r of rows) {
+    if (r.b2_key && String(r.fa_state || "") === "r2_deleted" && b2Ready(env)) {
+      const d = await b2Delete(env, String(r.b2_key));
+      if (d.ok) b2Freed += Number(r.size || 0);
+    }
+  }
+  const ids = rows.map((r) => Number(r.id));
+  const rkeys = rows.map((r) => String(r.r2_key || "")).filter(Boolean);
+  await sql(env, `DELETE FROM file_archive WHERE file_id IN (${ids.map(() => "?").join(",")})`, ids);
+  if (rkeys.length) {
+    await sql(env, `DELETE FROM file_archive WHERE r2_key IN (${rkeys.map(() => "?").join(",")})`, rkeys);
+  }
+  await sqlMany(env, rows.map((r) => ({
+    q: `INSERT OR REPLACE INTO file_archive(file_id,book_id,version_id,r2_key,b2_key,bytes,state,purged_at,purge_reason,created_at,updated_at)
+        VALUES(?,?,?,?,'',?,'purged',datetime('now'),'old_version',datetime('now'),datetime('now'))`,
+    args: [Number(r.id), Number(r.book_id || 0), Number(r.version_id || 0), String(r.r2_key || ""), Number(r.size || 0)],
+  })));
+  if (existing.length) {
+    await sql(env,
+      "UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-?), updated_at=datetime('now') WHERE id=1",
+      [freed, existing.length]);
+  }
+  if (b2Freed) {
+    await sql(env,
+      "UPDATE app_config SET v=CAST(MAX(0, CAST(v AS INTEGER)-?) AS TEXT), updated_at=datetime('now') WHERE k='b2_usage_bytes'",
+      [b2Freed]);
+  }
+  return { ok: failed === 0, purged: rows.length, freed, objects: existing.length, failed };
 }
 async function blocklistPurgeAll(env, adminId, qqs) {
   await ensureArchive(env);
@@ -1692,39 +1714,46 @@ async function blocklistPurgeAll(env, adminId, qqs) {
     `SELECT f.id, f.r2_key, f.size, f.book_id, f.version_id, f.qq, fa.b2_key, fa.state AS fa_state
        FROM files f LEFT JOIN file_archive fa ON fa.file_id=f.id
       WHERE f.admin_id=? AND f.qq IN (${ph})`, [adminId, ...qqs]));
-  let purged = 0, freed = 0, failed = 0;
+  if (!rows.length) return { ok: true, people: qqs.length, purged: 0, freed: 0, failed: 0 };
+  const idx = await r2ListPrefix(env, "out/");
+  const existing = rows.filter((r) => Object.prototype.hasOwnProperty.call(idx, String(r.r2_key)));
+  const keys = existing.map((r) => String(r.r2_key));
+  let failed = 0;
+  if (keys.length) {
+    try { await env.BUCKET.delete(keys); } catch (_) { failed += keys.length; }
+  }
+  const freed = existing.reduce((a, r) => a + Number(idx[String(r.r2_key)] || r.size || 0), 0);
+  let b2Freed = 0;
   for (const r of rows) {
-    try {
-      let exists = false;
-      try { exists = !!(await env.BUCKET.head(r.r2_key)); } catch (_) { exists = false; }
-      if (exists) await env.BUCKET.delete(r.r2_key);
-      const bkey = r.b2_key || b2KeyOf(r.r2_key);
-      if (bkey && b2Ready(env) && r.fa_state && r.fa_state !== "purged") {
-        const d = await b2Delete(env, bkey);
-        if (!d.ok) { failed++; continue; }
-      }
-      if (exists) {
-        await sql(env,
-          "UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-1), updated_at=datetime('now') WHERE id=1",
-          [Number(r.size || 0)]);
-        freed += Number(r.size || 0);
-      }
-      await sql(env, "DELETE FROM file_archive WHERE r2_key=? AND file_id<>?", [String(r.r2_key || ""), Number(r.id)]);
-      await sql(env,
-        `INSERT INTO file_archive(file_id,book_id,version_id,r2_key,b2_key,bytes,state,purged_at,purge_reason,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,'purged',datetime('now'),'blocklist',datetime('now'),datetime('now'))
-         ON CONFLICT(file_id) DO UPDATE SET state='purged', purged_at=datetime('now'),
-           purge_reason='blocklist', b2_key=excluded.b2_key, updated_at=datetime('now')`,
-        [Number(r.id), Number(r.book_id || 0), Number(r.version_id || 0), String(r.r2_key || ""),
-         String(bkey || ""), Number(r.size || 0)]);
-      purged++;
-    } catch (_) { failed++; }
+    const bkey = String(r.b2_key || b2KeyOf(r.r2_key) || "");
+    if (bkey && b2Ready(env) && r.fa_state && String(r.fa_state) !== "purged") {
+      const d = await b2Delete(env, bkey);
+      if (d.ok) b2Freed += Number(r.size || 0);
+    }
   }
-  if (purged) {
-    const objs = rows.length;
-    if (objs) { /* 账本已逐条扣减；对象数按实际存在的对象扣 */ }
+  const ids = rows.map((r) => Number(r.id));
+  const rkeys = rows.map((r) => String(r.r2_key || "")).filter(Boolean);
+  await sql(env, `DELETE FROM file_archive WHERE file_id IN (${ids.map(() => "?").join(",")})`, ids);
+  if (rkeys.length) {
+    await sql(env, `DELETE FROM file_archive WHERE r2_key IN (${rkeys.map(() => "?").join(",")})`, rkeys);
   }
-  return { ok: failed === 0, people: qqs.length, purged, freed, failed };
+  await sqlMany(env, rows.map((r) => ({
+    q: `INSERT OR REPLACE INTO file_archive(file_id,book_id,version_id,r2_key,b2_key,bytes,state,purged_at,purge_reason,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,'purged',datetime('now'),'blocklist',datetime('now'),datetime('now'))`,
+    args: [Number(r.id), Number(r.book_id || 0), Number(r.version_id || 0), String(r.r2_key || ""),
+           String(r.b2_key || b2KeyOf(r.r2_key) || ""), Number(r.size || 0)],
+  })));
+  if (existing.length) {
+    await sql(env,
+      "UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-?), updated_at=datetime('now') WHERE id=1",
+      [freed, existing.length]);
+  }
+  if (b2Freed) {
+    await sql(env,
+      "UPDATE app_config SET v=CAST(MAX(0, CAST(v AS INTEGER)-?) AS TEXT), updated_at=datetime('now') WHERE k='b2_usage_bytes'",
+      [b2Freed]);
+  }
+  return { ok: failed === 0, people: qqs.length, purged: rows.length, freed, failed };
 }
 function regenMail(code, hours) {
   const subject = "【通知】您的书已重新生成完成";
@@ -1818,7 +1847,7 @@ async function regenCreateTask(env, adminId, bookId, qq, versionIds) {
   }
   const cnt = Number(rowsToObjs(await sql(env,
     `SELECT COUNT(*) AS n FROM regen_tasks
-      WHERE admin_id=? AND book_id=? AND qq=?
+      WHERE admin_id=? AND book_id=? AND qq=? AND status<>'failed'
         AND date(requested_at,'+8 hours')=date('now','+8 hours')`,
     [adminId, bookId, qq]))[0]?.n || 0);
   if (cnt >= cfg.regen_daily_per_book) {
@@ -11691,6 +11720,7 @@ var OPT = ${optJson};
 
   /* 把响应渲染拆出来：管理员发码与邮箱自助共用同一段展示逻辑 */
   function renderClaim(r) {
+    if (REGEN_POLL) { clearInterval(REGEN_POLL); REGEN_POLL = 0; }
     var out = $("out"), go = $("go");
     CLAIMING = false; go.disabled = false; go.textContent = "领取";
     var d = r.data || {};
@@ -16759,9 +16789,10 @@ export default {
           if (bb && Number(bb.queue_minutes) > 0) queue = Number(bb.queue_minutes);
         } catch (_) { /* 没 body 就用环境变量 */ }
 
+        await ensureArchive(env);
         // 先查再改：① 能拿到 id 列表回给测试 ② 上限 50 条，避免一次写爆 Turso
         const dead = rowsToObjs(await sql(env,
-          `SELECT id,status FROM wm_batches
+          `SELECT id,status,plan_id FROM wm_batches
             WHERE (status='running' AND updated_at < datetime('now', ?))
                OR (status='queued'  AND updated_at < datetime('now', ?))
             LIMIT 50`, [`-${stuck} minutes`, `-${queue} minutes`]));
@@ -16773,6 +16804,9 @@ export default {
                     reason=?, finished_at=datetime('now'), updated_at=datetime('now')
               WHERE id=? AND status IN ('queued','running')`,
             [`watchdog: ${d.status} 超时未收敛`, d.id]);
+          if (String(d.plan_id || "").startsWith("regen:")) {
+            try { await regenOnPlanTerminal(env, String(d.plan_id)); } catch (_) { /* 任务收敛失败不影响看门狗 */ }
+          }
         }
         /* 溯源工单同样要收敛：Actions 超时/回调丢失时它会永远停在 running。 */
         const deadTrace = rowsToObjs(await sql(env,
