@@ -124,6 +124,8 @@ CREATE TABLE IF NOT EXISTS books (
   share_scope TEXT DEFAULT NULL,                      -- JSON {groups:[],qqs:[]}；NULL=不限制
   share_note     TEXT DEFAULT '',
   claim_mode TEXT NOT NULL DEFAULT 'code',       -- code=取件码 | email=邮箱验证码（读者自助）
+  archive_mode TEXT NOT NULL DEFAULT 'inherit',  -- inherit=跟随全局 | off=单独关闭归档 | custom=自定义天数
+  archive_n_days INTEGER,                         -- 仅 custom 使用
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -473,3 +475,75 @@ CREATE TABLE IF NOT EXISTS netdisk_shares (
 );
 CREATE INDEX IF NOT EXISTS ix_nd_book ON netdisk_shares(admin_id, book_id, qq);
 CREATE INDEX IF NOT EXISTS ix_nd_exp ON netdisk_shares(status, expires_at);
+
+
+-- 操作审计（2026-12-26 P0-2）：谁在什么时候改了什么（范围/拉黑/版本/书单/备份…）
+-- 只增不改；管理端「系统信息 → 操作审计」按时间倒序查看。
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  admin_id INTEGER DEFAULT 1,
+  action TEXT NOT NULL,
+  target TEXT DEFAULT '',
+  detail TEXT DEFAULT '',
+  ip TEXT DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_audit_created ON audit_logs(id DESC);
+
+
+/* 2026-12-30 阶段 1：冷归档 / 实时重生成 */
+CREATE TABLE IF NOT EXISTS file_archive (
+  file_id     INTEGER PRIMARY KEY,
+  book_id     INTEGER NOT NULL,
+  version_id  INTEGER NOT NULL,
+  r2_key      TEXT NOT NULL UNIQUE,
+  b2_key      TEXT NOT NULL DEFAULT '',
+  bytes       INTEGER NOT NULL DEFAULT 0,
+  sha256      TEXT,
+  etag        TEXT DEFAULT '',
+  state       TEXT NOT NULL DEFAULT 'pending',
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT DEFAULT '',
+  verified_at TEXT, archived_at TEXT, purged_at TEXT, purge_reason TEXT,
+  last_access_at TEXT,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_fa_state ON file_archive(state, updated_at);
+CREATE INDEX IF NOT EXISTS ix_fa_book  ON file_archive(book_id, archived_at);
+
+CREATE TABLE IF NOT EXISTS regen_tasks (
+  id          TEXT PRIMARY KEY,
+  admin_id    INTEGER NOT NULL,
+  book_id     INTEGER NOT NULL,
+  qq          TEXT NOT NULL,
+  version_ids TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'queued',
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  batch_id    TEXT DEFAULT '',
+  batch_ids   TEXT DEFAULT '[]',
+  error       TEXT DEFAULT '',
+  notified_at TEXT,
+  requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+  started_at TEXT, finished_at TEXT,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_rt_qq_book ON regen_tasks(admin_id, qq, book_id, status);
+CREATE INDEX IF NOT EXISTS ix_rt_status ON regen_tasks(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS regen_codes (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id     TEXT NOT NULL UNIQUE,
+  admin_id    INTEGER NOT NULL,
+  book_id     INTEGER NOT NULL,
+  qq          TEXT NOT NULL,
+  code_hash   TEXT NOT NULL,
+  salt        TEXT NOT NULL,
+  expires_at  TEXT NOT NULL,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  used_at     TEXT,
+  uses        INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_rc_lookup ON regen_codes(admin_id, book_id, qq, expires_at);
