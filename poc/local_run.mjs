@@ -13,6 +13,7 @@
  * 用法： node poc/local_run.mjs http://127.0.0.1:8788
  */
 import { default as worker, makeToken, INITPW } from "./worker_poc.js";
+import { createHash } from "node:crypto";
 
 const TURSO = process.argv[2] || "http://127.0.0.1:8788";
 const t0 = Date.now();
@@ -20,6 +21,7 @@ const ms = (x) => Math.round(x);
 
 /* ---------------- 假 R2 / KV ---------------- */
 const bucket = new Map();
+const b2bucket = new Map();
 const kv = new Map();
 
 const BUCKET = {
@@ -37,14 +39,19 @@ const BUCKET = {
       const slice = buf.subarray(off, Math.min(total, off + len));
       return { body: slice, size: total, range: { offset: off, length: slice.byteLength } };
     }
-    return { body: buf, size: total };
+    return { body: buf, size: total, httpMetadata: v.httpMetadata || null };
   },
-  async put(key, body) {
+  async put(key, body, opts) {
     const buf = body instanceof ReadableStream
       ? new Uint8Array(await new Response(body).arrayBuffer())
       : body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer());
-    bucket.set(key, { bytes: buf, uploaded: new Date() });
+    bucket.set(key, { bytes: buf, uploaded: new Date(), httpMetadata: (opts && opts.httpMetadata) || null });
     return { key, size: buf.byteLength };
+  },
+  async head(key) {
+    const v = bucket.get(key);
+    if (!v) return null;
+    return { key, size: v.bytes.byteLength, uploaded: v.uploaded, httpMetadata: v.httpMetadata || null };
   },
   async delete(key) {
     // R2 真实绑定支持传数组批量删（上限 1000），删书时会用到
@@ -68,6 +75,7 @@ const BUCKET = {
 const KV = {
   async get(k) { return kv.get(k) ?? null; },
   async put(k, v) { kv.set(k, v); },
+  async delete(k) { kv.delete(k); },
 };
 
 const env = {
@@ -99,6 +107,12 @@ const env = {
   SENDPULSE_FROM: "noreply@xiuxiumail3.poc.local",
   SMTP2GO_API_KEY: "api-test", SMTP2GO_FROM: "noreply@xiuxiumail4.poc.local",
   IP_SALT: "ip-salt-local",
+  BACKUP_ENC_KEY: "c".repeat(64),   // 局部测试用 hex 密钥（32 字节）
+  B2_ENDPOINT: "https://b2.example.test",
+  B2_REGION: "us-east-005",
+  B2_BUCKET: "b2-local",
+  B2_KEY_ID: "b2-key-local",
+  B2_APP_KEY: "b2-secret-local",
 };
 
 /* ---------------- 拦报警 webhook ---------------- */
@@ -116,6 +130,44 @@ globalThis.fetch = async (input, init) => {
   if (u.startsWith("https://api.github.com/")) {
     lastDispatch = { url: u, body: JSON.parse(init?.body || "{}") };
     return new Response(null, { status: 204 });
+  }
+  if (u.startsWith("https://b2.example.test/")) {
+    const url = new URL(u);
+    const key = decodeURIComponent(url.pathname.replace(/^\/[^/]+\//, ""));
+    const method = String((init && init.method) || "GET").toUpperCase();
+    const rh = (init && init.headers) || {};
+    const rng = rh.get ? rh.get("range") : (rh["range"] || rh["Range"] || "");
+    if (method === "PUT") {
+      const buf = new Uint8Array(await new Response(init.body).arrayBuffer());
+      b2bucket.set(key, buf);
+      return new Response(null, { status: 200, headers: { ETag: '"etag-' + buf.length + '"' } });
+    }
+    if (method === "DELETE") {
+      b2bucket.delete(key);
+      return new Response(null, { status: 204 });
+    }
+    const b = b2bucket.get(key);
+    if (!b) return new Response("not found", { status: 404 });
+    if (method === "HEAD") {
+      return new Response(null, { status: 200, headers: {
+        "Content-Length": String(b.length), ETag: '"etag-' + b.length + '"' } });
+    }
+    if (method === "GET") {
+      const m = /bytes=(\d+)-(\d*)/.exec(String(rng || ""));
+      if (m) {
+        const st = Number(m[1]);
+        let en = m[2] === "" ? b.length - 1 : Number(m[2]);
+        if (en >= b.length) en = b.length - 1;
+        if (st > b.length - 1 || en < st) return new Response("", { status: 416, headers: { "Content-Range": "bytes */" + b.length } });
+        const slice = b.slice(st, en + 1);
+        return new Response(slice, { status: 206, headers: {
+          "Content-Length": String(slice.length), "Content-Range": "bytes " + st + "-" + en + "/" + b.length,
+          "Accept-Ranges": "bytes", "Content-Type": "application/epub+zip" } });
+      }
+      return new Response(b, { status: 200, headers: {
+        "Content-Length": String(b.length), "Accept-Ranges": "bytes",
+        "Content-Type": "application/epub+zip", ETag: '"etag-' + b.length + '"' } });
+    }
   }
   return realFetch(input, init);
 };
@@ -1313,10 +1365,21 @@ rec("   水印记录仍可查（书删了溯源不断）", r.data.ok === true, r
   const left = await bootSql(`SELECT COUNT(*) AS n FROM files WHERE qq='${QQ}'`);
   const leftN = Number(left.results?.[0]?.response?.result?.rows?.[0]?.[0]?.value || 0);
   const codeKept = ((await call("GET", "/api/admin/codes?q=" + QQ)).data.codes || []).length;
-  rec("㉖ 清理黑名单成品：删对象 + 回冲配额 + 留码",
-    pg.data.ok && pg.data.purged >= 1 && leftN === 0 &&
+  rec("㉖ 清理黑名单成品：删 R2/B2 + 回冲配额 + 留码留台账",
+    pg.data.ok && pg.data.purged >= 1 && leftN === 1 && !bucket.has("out/purge_test.epub") &&
     afterQ.used_bytes < beforeQ.used_bytes && codeKept === 1,
-    pg.ms, `purged=${pg.data.purged} 释放=${pg.data.freed_bytes}B 码=${codeKept}`);
+    pg.ms, `purged=${pg.data.purged} 释放=${pg.data.freed_bytes}B 码=${codeKept} 台账=${leftN}`);
+
+  // ④ 修改黑名单备注（2026-12-26：PATCH /api/admin/blocklist/:id）
+  const bl = (await call("GET", "/api/admin/blocklist")).data.blocklist || [];
+  const blRow = bl.find((x) => String(x.qq) === QQ);
+  let patchOk = false;
+  if (blRow) {
+    await call("PATCH", "/api/admin/blocklist/" + blRow.id, { reason: "改后备注-测试" });
+    const bl2 = (await call("GET", "/api/admin/blocklist")).data.blocklist || [];
+    patchOk = (bl2.find((x) => x.id === blRow.id) || {}).reason === "改后备注-测试";
+  }
+  rec("㉖ 黑名单备注可修改（PATCH）", patchOk, undefined, patchOk ? "reason 已更新" : "未生效");
 }
 
 /* ---------------- ㉗ 按书短链 / 多版本打标 / 探测不扣次 ---------------- */
@@ -2264,7 +2327,7 @@ async function getText(path) {
 
   // 7h. 打标缺口只算当前版本（2026-12-10）：历史版"仅溯源"，不产生假缺口
   rec("㊷ 打标缺口只算当前版本（历史版不要求补打）",
-    src.includes("WHERE v.book_id=? AND b.admin_id=? AND v.is_current=1 ORDER BY v.id") &&
+    src.includes("WHERE v.book_id=? AND b.admin_id=? AND v.is_current=1 AND v.kind<>'custom' ORDER BY v.id") &&
     !src.includes("WHERE v.book_id=? AND b.admin_id=? ORDER BY v.id`, [bkid, adminId])"),
     undefined, "book18 实测 12 份缺口全来自历史 v1.1");
 
@@ -2278,18 +2341,48 @@ async function getText(path) {
   // 7j. 书籍管理默认收起历史版本，保留展开切换
   rec("㊷ 书籍管理默认收起历史版本",
     pg.text.includes('data-oldtog') && pg.text.includes('class="oldvers"') &&
-    src.includes("S.openOld") && src.includes("oldVers.map(verRow)") &&
+    src.includes("S.openOld") && src.includes("oldVers.map(function(v){ return verRow(v, false); })") &&
     src.includes('wrap.style.display = opened ? "" : "none"'),
     undefined, "当前版常显，历史版可展开");
 
+  // 7j2. 联系人页四子标签 + 当前书条隐藏 + 黑名单改备注入口（2026-12-26）
+  rec("㊷ 联系人页四子标签与当前书隐藏",
+    pg.text.includes('id="ctTabs"') && pg.text.includes('data-ct="batch"') &&
+    pg.text.includes('data-ct="block"') && pg.text.includes('id="ctMembersView"') &&
+    src.includes('which === "books" || which === "codes" || which === "share"') &&
+    src.includes('PATCH') && src.includes('data-ble'),
+    undefined, "分组/批量加人/导出/黑名单；成员独立视图；黑名单改备注");
+
+  // 7j3. 按人发书-发网盘：同一本书一行，普通版/定制版行内分组
+  rec("㊷ 按人发书发网盘一书一行（普通+定制同卡）",
+    src.includes("function pmNdRender") && src.includes("class=\"pndbk\"") &&
+    src.includes("全选全部书（普通版 + 定制版）") && src.includes("pmNdShort"),
+    undefined, "长备注省略 + 可展开；选择作用域图例");
+
+  // 7j4. 书籍管理定制书默认收起
+  rec("㊷ 书籍管理定制书默认收起",
+    src.includes("data-custtog") && src.includes("S.openCust") &&
+    src.includes("cust.map(function(v){ return verRow(v, true); }).join(\"\")"),
+    undefined, "与历史版本同一套折叠交互");
+
+  // 7j5. 管理端 CSP 放行封面/预览 + 封面失败保留 data-pv + 批量 toast（2026-12-26 测试报告整改）
+  rec("㊷ 管理端 CSP/封面降级/批量反馈已修",
+    src.includes('img-src * data: blob:') &&
+    src.includes('dv.setAttribute("data-pv", pv)') &&
+    src.includes('toast("已" + label + " " + cn + " 条码", "ok")') &&
+    src.includes('all.title = "全选当前显示的 "'),
+    undefined, "跨域封面不被 CSP 拦；封面 404 仍保留预览入口；批量操作有数量 toast");
+
   // 7k. 联系人按分组导出 CSV（2026-12-13 改多选分组）
-  rec("㊷ 联系人可按（多选）分组导出 CSV",
+  rec("㊷ 联系人矩阵导出 CSV（组列打勾+组数+组名）",
     pg.text.includes('id="expGroupChips"') && pg.text.includes('id="doExportContacts"') &&
     src.includes("function fillExportGroups") &&
     src.includes("function expCheckedGids") &&
-    src.includes('["QQ号", "备注", "所属分组"]') &&
+    src.includes('"加入组数", "所有加入的组名"') &&
+    src.includes("/api/admin/contacts/matrix") &&
+    src.includes('x.groups[gid] ? "√" : ""') &&
     src.includes('"\\\\ufeff"'),
-    undefined, "多选分组合并去重，带 BOM");
+    undefined, "每行一个 QQ，列为组打 √，末两列组数/组名，带 BOM");
 
   // 7l. 每版下载次数默认 5 次（2026-12-13 从 10 收到 5）；邮件每日 3 次不变
   rec("㊷ 每版下载次数默认 5 次（邮件额度仍 3）",
@@ -2359,8 +2452,8 @@ async function getText(path) {
     /* 2026-12-13 第 6 轮：范围内没本书码的人按全局码补（一人一码全站通用） */
     src.includes("FROM claim_codes WHERE admin_id=? AND qq IN (${ph})") &&
     src.includes("SUM(IFNULL(u.uses,0)) AS used_b") &&
-    src.includes("<span class=\"use\">0/' + nCap +"),
-    undefined, "没发码/-/未出书 三个问题一起修");
+    src.includes("vdetHtml(nLeft + '/' + nCap, c.ver_counts)"),
+    undefined, "没发码/-/未出书 + 多版本总次数/▾明细");
 
   rec("㊷ 打标跳过已有成品（不重复产出/不堆孤儿）",
     src.includes("const doneSet = new Set();") &&
@@ -2838,8 +2931,9 @@ async function getText(path) {
   const dashBlock = src.slice(src.indexOf('id="tab-dash"'), src.indexOf('id="tab-books-master"') > 0
     ? src.indexOf('id="tab-books-master"') : src.length);
   rec("㊽ 依赖体检已挪到系统信息",
-    src.includes('system: function(){ loadQuota(); loadSysInfo(); loadDeps(false); }'),
-    undefined, "system pane");
+    src.includes('system: function(){ loadQuota(); loadSysInfo(); loadStorage(); loadDeps(false); loadBackup(); loadAudit(); }') &&
+    src.includes('id="depsList"') && src.includes('id="sysInfo"'),
+    undefined, "system pane（含备份与审计入口）");
 
   // 收尾
   await bootSql("DELETE FROM group_members WHERE group_id IN (?,?)",
@@ -2991,6 +3085,315 @@ let bad = rows.filter((x) => !x.ok);
     b1.ms, `book1=${q1.length} book2=${q2.length}`);
   await bootSql("DELETE FROM claim_codes WHERE qq IN (?,?)",
     [{ type: "text", value: cq1 }, { type: "text", value: cq2 }]);
+
+  /* ---------- 2026-12-26 五轮：缩略图 / 备份 / 审计 / 封面体检 / 登录限频 ---------- */
+  {
+    await BUCKET.put("covers/book-999999", new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), { httpMetadata: { contentType: "image/jpeg" } });
+    const cFull = await call("GET", "/c/book-999999");
+    const cFallback = await call("GET", "/c/t-book-999999");
+    await BUCKET.put("covers/t-book-999999", new Uint8Array([0xff, 0xd8, 0xff, 0x00]), { httpMetadata: { contentType: "image/jpeg" } });
+    const cThumb = await call("GET", "/c/t-book-999999");
+    rec("㊾ 封面缩略图路由：t-* 命中缩略图、缺失回退原图、允许跨域",
+      cFull.status === 200 && cFallback.status === 200 && cThumb.status === 200 &&
+      (cThumb.data._bytes || 0) === 4 && (cFallback.data._bytes || 0) === 4 &&
+      cFull.headers.get("access-control-allow-origin") === "*",
+      undefined, `full=${cFull.data._bytes}B thumb=${cThumb.data._bytes}B fallback=${cFallback.data._bytes}B`);
+  }
+  {
+    const bkRun = await call("POST", "/api/admin/backup/run", {});
+    const bkList = await call("GET", "/api/admin/backup");
+    const key = (bkRun.data || {}).key || "";
+    const rawRes = await worker.fetch(new Request("https://poc.local/api/admin/backup/file?key=" + encodeURIComponent(key), {
+      headers: { "X-Admin-Pass": env.ADMIN_PASS },
+    }), env);
+    const rawBuf = new Uint8Array(await rawRes.arrayBuffer());
+    let bkObj = null;
+    try {
+      const magic = String.fromCharCode(...rawBuf.slice(0, 5));
+      const iv = rawBuf.slice(5, 17), ct = rawBuf.slice(17);
+      const k = Uint8Array.from({ length: 32 }, (_, i) => parseInt(env.BACKUP_ENC_KEY.slice(i * 2, i * 2 + 2), 16));
+      const kk = await crypto.subtle.importKey("raw", k, "AES-GCM", false, ["decrypt"]);
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, kk, ct);
+      if (magic === "WMBK1") bkObj = JSON.parse(new TextDecoder().decode(plain));
+    } catch (_) { bkObj = null; }
+    const bkCron = await call("POST", "/internal/backup/run", {}, { "X-Admin-Pass": "", "X-Watchdog-Token": "wd-local" });
+    const bkDenied = await call("POST", "/internal/backup/run", {}, { "X-Admin-Pass": "", "X-Watchdog-Token": "wrong" });
+    rec("㊾ P0 备份：加密快照写 R2 + 列表/下载/解密/定时入口鉴权",
+      bkRun.status === 200 && bkRun.data.ok && /^backups\/db-\d{14}\.json\.enc$/.test(key) &&
+      bkList.status === 200 && bkList.data.ok && bkList.data.meta && !!bkList.data.meta.at &&
+      (bkList.data.files || []).length >= 1 && (bkList.data.files || []).every((f) => f.enc === true) &&
+      rawRes.status === 200 && rawBuf.slice(0, 5).toString() === "87,77,66,75,49" &&
+      !!bkObj && !!bkObj.tables && !!bkObj.schema &&
+      bkCron.status === 200 && bkCron.data.ok && bkDenied.status === 403,
+      undefined, `key=${key} bytes=${rawBuf.length} tables=${bkRun.data.tables} dec=${!!bkObj}`);
+  }
+  {
+    // 备份密钥缺失时必须拒绝写明文
+    const oldKey = env.BACKUP_ENC_KEY; delete env.BACKUP_ENC_KEY;
+    const noKey = await call("POST", "/api/admin/backup/run", {});
+    env.BACKUP_ENC_KEY = oldKey;
+    rec("㊾ P0 备份：缺加密密钥拒绝生成明文备份",
+      noKey.status === 500 && noKey.data && noKey.data.ok === false && String(noKey.data.error || "").includes("BACKUP_ENC_KEY"),
+      undefined, noKey.status + "/" + String((noKey.data || {}).error || "").slice(0, 40));
+  }
+  {
+    const au = await call("GET", "/api/admin/audit?q=backup");
+    const au2 = await call("GET", "/api/admin/audit?q=blocklist");
+    const ch = await call("POST", "/api/admin/catalog/cover-health", {});
+    const thumb = await call("POST", "/api/admin/catalog/thumb", { name: "p-abcdef1234567890", data: "data:image/jpeg;base64,/9j/2Q==" });
+    rec("㊾ P0 审计与封面体检/缩略图上传接口可用",
+      au.status === 200 && au.data.ok && (au.data.logs || []).some((x) => String(x.action).indexOf("backup") >= 0) &&
+      au2.status === 200 && (au2.data.logs || []).length >= 1 &&
+      ch.status === 200 && ch.data.ok === true && typeof ch.data.total === "number" &&
+      thumb.status === 200 && thumb.data.ok,
+      undefined, `audit=${(au.data.logs || []).length} ch=${ch.status}/${JSON.stringify(ch.data).slice(0,100)} thumb=${thumb.status}/${JSON.stringify(thumb.data).slice(0,80)}`);
+  }
+  {
+    const src2 = readFileSync(new URL("./worker_poc.js", import.meta.url), "utf8");
+    rec("㊾ 代码检查：缩略图/巡检/备份/审计/限频/体验项",
+      src2.includes("/api/admin/catalog/thumb") && src2.includes("function catMakeThumb") &&
+      src2.includes("catEnsureThumbs") && src2.includes("cover_thumb") && src2.includes("covers/t-") &&
+      src2.includes("/api/admin/backup/run") && src2.includes("/internal/backup/run") &&
+      src2.includes('id="bkRun"') && src2.includes('id="auditList"') && src2.includes("function loadAudit") &&
+      src2.includes("lfN >= 6") && src2.includes('id="catCoverHealth"') && src2.includes("catalogCoverHealth") &&
+      src2.includes("gmap[k]") && src2.includes("dotmenu") && src2.includes('id="lkFilter"') &&
+      src2.includes("details class=\"fold\""),
+      undefined, "缩略图/封面巡检；备份+恢复说明；审计；登录限频；网盘聚合/更多菜单/折叠/链接筛选");
+  }
+  {
+    kv.delete("lf:unknown");
+    let last = null;
+    for (let i = 0; i < 6; i++) last = await call("POST", "/api/admin/login", { password: "wrong-" + i }, { "X-Admin-Pass": "" });
+    const blocked = await call("POST", "/api/admin/login", { password: INITPW }, { "X-Admin-Pass": "" });
+    kv.delete("lf:unknown");
+    const recover = await call("POST", "/api/admin/login", { password: INITPW }, { "X-Admin-Pass": "" });
+    rec("㊾ 登录失败限频：连续 6 次错误后 429，窗口清零可恢复",
+      last && last.status === 401 && blocked.status === 429 && recover.status === 200,
+      undefined, `6th=${last && last.status} blocked=${blocked.status} recover=${recover.status}`);
+  }
+
+  /* ---------- 2026-12-26 六轮：WebP 预览图 / ②④多版本次数统一 / 书单快控 UI / 矩阵口径 ---------- */
+  {
+    const bid = 9901, tqq = "123459901";
+    await bootSql(`DELETE FROM code_uses WHERE code_id IN (SELECT id FROM claim_codes WHERE book_id=${bid})`);
+    await bootSql(`DELETE FROM claim_codes WHERE book_id=${bid}`);
+    await bootSql(`DELETE FROM files WHERE book_id=${bid}`);
+    await bootSql(`DELETE FROM book_versions WHERE book_id=${bid}`);
+    await bootSql(`DELETE FROM books WHERE id=${bid}`);
+    await bootSql(`DELETE FROM recipients WHERE qq='${tqq}'`);
+    await bootSql(`INSERT OR REPLACE INTO books(id,admin_id,title,r2_key,size,share_status,mode,share_scope)
+                   VALUES(${bid},1,'次数双版本测试','books/9901/v1.epub',1000,'open','multi',
+                          '{"qqs":["${tqq}"],"groups":[]}')`);
+    const va = await bootSql(`INSERT INTO book_versions(book_id,version_no,label,r2_key,filename,size,is_current,kind)
+                              VALUES(${bid},1,'手机版母本','books/9901/v1.epub','a.epub',1000,1,'revision')`);
+    const vb = await bootSql(`INSERT INTO book_versions(book_id,version_no,label,r2_key,filename,size,is_current,kind)
+                              VALUES(${bid},2,'Kindle母本','books/9901/v2.epub','b.epub',1000,1,'variant')`);
+    await bootSql(`INSERT INTO recipients(admin_id,qq,note) VALUES(1,'${tqq}','双版本测试')`);
+    await bootSql(`INSERT INTO claim_codes(admin_id,book_id,qq,code,max_uses) VALUES(1,${bid},'${tqq}','TWO9901',5)`);
+    const vids = (await bootSql(`SELECT id,version_no FROM book_versions WHERE book_id=${bid} ORDER BY version_no`))
+      .results?.[0]?.response?.result?.rows?.map((r) => r[0].value) || [];
+    const cid = Number(await sqlVal(`SELECT id FROM claim_codes WHERE book_id=${bid} AND qq='${tqq}'`));
+    const r1 = (await call("GET", `/api/admin/recipients?book_id=${bid}&page=1&size=20`)).data.recipients || [];
+    const r2 = (await call("GET", `/api/admin/codes?book_id=${bid}`)).data.codes || [];
+    const rp1 = r1.find((x) => String(x.qq) === tqq) || {};
+    const rc1 = r2.find((x) => String(x.qq) === tqq) || {};
+    rec("㊾ ②领取人 多版本剩余总次数=每版上限×版本数(10) + 每版明细",
+      Number(rp1.left_sum) === 10 && Number(rp1.cap) === 10 &&
+      (rp1.ver_counts || []).length === 2 && (rp1.ver_counts || []).every((v) => Number(v.left) === 5),
+      undefined, `left_sum=${rp1.left_sum} cap=${rp1.cap} vers=${(rp1.ver_counts || []).length}`);
+    rec("㊾ ④交付状态 多版本显示 10/10（不再 5/10）+ 每版明细",
+      Number(rc1.left_sum) === 10 && Number(rc1.cap) === 10 &&
+      (rc1.ver_counts || []).length === 2 && (rc1.ver_counts || []).every((v) => Number(v.left) === 5),
+      undefined, `left_sum=${rc1.left_sum} cap=${rc1.cap} vers=${(rc1.ver_counts || []).length}`);
+    await bootSql(`INSERT INTO code_uses(code_id,version_id,uses) VALUES(${cid},${vids[0]},2)
+                   ON CONFLICT(code_id,version_id) DO UPDATE SET uses=2`);
+    const rp3 = ((await call("GET", `/api/admin/recipients?book_id=${bid}&page=1&size=20`)).data.recipients || []).find((x) => String(x.qq) === tqq) || {};
+    const rc3 = ((await call("GET", `/api/admin/codes?book_id=${bid}`)).data.codes || []).find((x) => String(x.qq) === tqq) || {};
+    rec("㊾ ②④ 单版已用 2 次：总剩 8，展开 [3,5] 两版一致",
+      Number(rp3.left_sum) === 8 && Number(rc3.left_sum) === 8 &&
+      (rp3.ver_counts || []).map((v) => Number(v.left)).join(",") === "3,5" &&
+      (rc3.ver_counts || []).map((v) => Number(v.left)).join(",") === "3,5",
+      undefined, `recip=${rp3.left_sum} codes=${rc3.left_sum} det=${(rp3.ver_counts || []).map((v) => v.left).join(",")}`);
+    await bootSql(`DELETE FROM code_uses WHERE code_id IN (SELECT id FROM claim_codes WHERE book_id=${bid})`);
+    await bootSql(`DELETE FROM claim_codes WHERE book_id=${bid}`);
+    await bootSql(`DELETE FROM files WHERE book_id=${bid}`);
+    await bootSql(`DELETE FROM book_versions WHERE book_id=${bid}`);
+    await bootSql(`DELETE FROM books WHERE id=${bid}`);
+    await bootSql(`DELETE FROM recipients WHERE qq='${tqq}'`);
+  }
+  {
+    const src2 = readFileSync(new URL("./worker_poc.js", import.meta.url), "utf8");
+    rec("㊾ WebP 预览图/缩略图 + 矩阵按所选分组 + 书单快控/分段弹窗静态检查",
+      src2.includes("function catCanvasData") && src2.includes('toDataURL("image/webp"') &&
+      (src2.includes("previews 自动压缩为 WebP") || src2.includes("自动压缩为 WebP")) &&
+      src2.includes("var selNames = x.gids.filter(function (gid) { return colSet[gid]; })") &&
+      src2.includes('data-ctog="') && src2.includes('data-cpay="') && src2.includes('data-cprice="') &&
+      src2.includes('data-cetab="quick"') && src2.includes('data-cepane="img"') &&
+      src2.includes('id="catPvModal"') && src2.includes("pv-cell") &&
+      src2.includes("function custShort") && src2.includes("accbox") && src2.includes("cust-list") &&
+      src2.includes("function vdetHtml"),
+      undefined, "WebP/矩阵口径/快控卡片/分段弹窗/版本手风琴/次数展开");
+  }
+
+  /* 2026-12-30 阶段 1：冷归档 / B2 回源 / 重生成 */
+  {
+    const BID = 9601, VID = 9601, OLDV = 9602, TQQ = "123459601";
+    for (const q of [
+      `DELETE FROM file_archive WHERE book_id=${BID}`,
+      `DELETE FROM regen_codes WHERE book_id=${BID}`,
+      `DELETE FROM regen_tasks WHERE book_id=${BID}`,
+      `DELETE FROM files WHERE book_id=${BID}`,
+      `DELETE FROM claim_codes WHERE book_id=${BID}`,
+      `DELETE FROM wm_batches WHERE plan_id LIKE 'regen:%' AND book_id=${BID}`,
+      `DELETE FROM mail_logs WHERE qq='${TQQ}'`,
+      `DELETE FROM wm_mapping WHERE qq='${TQQ}'`,
+      `DELETE FROM book_versions WHERE book_id=${BID}`,
+      `DELETE FROM books WHERE id=${BID}`,
+    ]) await bootSql(q);
+    bucket.set("books/9601/1.epub", { bytes: mother });
+    await bootSql(`INSERT INTO books(id,admin_id,title,r2_key,size,share_status,claim_mode) VALUES(${BID},1,'[归档测试]',?,?,'open','email')`,
+      ["books/9601/1.epub", 153000]);
+    await bootSql(`INSERT INTO book_versions(id,book_id,version_no,label,r2_key,filename,size,is_current,kind) VALUES(${VID},${BID},1,'测试版',?, 'test.epub',153000,1,'revision')`,
+      ["books/9601/1.epub"]);
+    await bootSql(`INSERT INTO book_versions(id,book_id,version_no,label,r2_key,filename,size,is_current,kind) VALUES(${OLDV},${BID},2,'旧版',?, 'old.epub',100,0,'revision')`,
+      ["books/9601/old.epub"]);
+    await bootSql(`INSERT INTO files(admin_id,qq,book_id,batch_id,r2_key,token,size,version_id) VALUES(1,?,${BID},'b-arch',?,?,4096,${VID})`,
+      [TQQ, "out/test-arch-601.epub", "tk-arch-601"]);
+    await bootSql(`INSERT INTO files(admin_id,qq,book_id,batch_id,r2_key,token,size,version_id) VALUES(1,?,${BID},'b-old',?,?,100,${OLDV})`,
+      [TQQ, "out/test-old-601.epub", "tk-old-601"]);
+    bucket.set("out/test-arch-601.epub", { bytes: new Uint8Array(4096).fill(7) });
+    bucket.set("out/test-old-601.epub", { bytes: new Uint8Array(100) });
+    await bootSql(`INSERT INTO claim_codes(admin_id,book_id,qq,code,status,uses,max_uses) VALUES(1,${BID},?,'TEST601','active',0,5)`, [TQQ]);
+    const fileId = Number(await sqlVal(`SELECT id FROM files WHERE r2_key='out/test-arch-601.epub'`));
+
+    const gc = await call("POST", "/api/admin/archive/gc-old", {});
+    const oldObjGone = !bucket.has("out/test-old-601.epub");
+    const oldRowKept = Number(await sqlVal(`SELECT COUNT(*) FROM files WHERE r2_key='out/test-old-601.epub'`));
+    rec("㊿ 阶段1 历史版本 GC：删对象 + 保留台账",
+      gc.data.ok && gc.data.purged >= 1 && oldObjGone && oldRowKept === 1,
+      gc.ms, `purged=${gc.data.purged} freed=${gc.data.freed}`);
+
+    const plan = await call("POST", "/internal/archive/plan", { manual: true, book_ids: [BID] }, { "X-Watchdog-Token": "wd-local" });
+    const planOk = plan.status === 200 && plan.data.ok && plan.data.count === 1 &&
+      (plan.data.files || [])[0] && plan.data.files[0].r2_key === "out/test-arch-601.epub";
+    rec("㊿ 阶段1 归档计划：手动指定书生成候选", planOk, plan.ms,
+      `count=${plan.data.count} bytes=${plan.data.bytes}`);
+
+    const b2key = plan.data.files[0].b2_key;
+    const badConf = await call("POST", "/internal/archive/confirm", { file_id: fileId, b2_key: b2key, bytes: 4096 },
+      { "X-Watchdog-Token": "wd-local" });
+    const r2Kept = bucket.has("out/test-arch-601.epub");
+    const faFailed = await sqlVal("SELECT state FROM file_archive WHERE file_id=?", [fileId]);
+    rec("㊿ 阶段1 未上传 B2 不能删 R2（失败保留可重试）",
+      badConf.status === 502 && r2Kept && faFailed === "failed", badConf.ms,
+      `status=${badConf.status} state=${faFailed} r2=${r2Kept}`);
+
+    const plan2 = await call("POST", "/internal/archive/plan", { manual: true, book_ids: [BID] }, { "X-Watchdog-Token": "wd-local" });
+    b2bucket.set(b2key, new Uint8Array(4096).fill(7));
+    const conf = await call("POST", "/internal/archive/confirm",
+      { file_id: fileId, b2_key: b2key, bytes: 4096, sha256: "sha-test", etag: "etag-test" },
+      { "X-Watchdog-Token": "wd-local" });
+    const faState = await sqlVal("SELECT state FROM file_archive WHERE file_id=?", [fileId]);
+    const b2ok = b2bucket.has(b2key) && b2bucket.get(b2key).length === 4096;
+    rec("㊿ 阶段1 先传 B2 校验成功再删 R2 + 记账",
+      plan2.data.count === 1 && conf.status === 200 && conf.data.ok && !bucket.has("out/test-arch-601.epub") &&
+      faState === "r2_deleted" && b2ok,
+      conf.ms, `state=${faState} b2=${b2ok} usage=${conf.data.b2_usage}`);
+
+    const cl = await reader("GET", `/api/claim?qq=${TQQ}&code=TEST601&book_id=${BID}`);
+    const dlUrl = (cl.data.versions || [])[0] && cl.data.versions[0].url || "";
+    const dlPath = dlUrl.replace("https://poc.local", "");
+    const dlB2 = dlPath ? await reader("GET", dlPath) : { status: 0, data: { _bytes: 0 } };
+    rec("㊿ 阶段1 已归档成品领取就绪 + /dl 从 B2 回源",
+      cl.status === 200 && cl.data.ready && dlUrl.includes("/dl?") && dlB2.status === 200 && dlB2.data._bytes === 4096,
+      cl.ms, `claim=${cl.status} dl=${dlB2.status} bytes=${dlB2.data._bytes}`);
+
+    const rangeReq = new Request("https://poc.local" + dlPath, { headers: { Range: "bytes=0-1023" } });
+    const rangeRes = await worker.fetch(rangeReq, env);
+    const rangeBuf = await rangeRes.arrayBuffer();
+    rec("㊿ 阶段1 /dl B2 回源 Range 206 透传",
+      dlPath && rangeRes.status === 206 && rangeBuf.byteLength === 1024 &&
+      String(rangeRes.headers.get("content-range") || "").startsWith("bytes 0-1023/4096"),
+      undefined, `status=${rangeRes.status} len=${rangeBuf.byteLength}`);
+
+    /* 模拟 B2 滚动清理：对象被清 + 状态 purged → 读者领取触发重生成 */
+    await bootSql("UPDATE file_archive SET state='purged', purged_at=datetime('now'), purge_reason='rolling_b2_full' WHERE file_id=?", [fileId]);
+    b2bucket.delete(b2key);
+    const cl2 = await reader("GET", `/api/claim?qq=${TQQ}&code=TEST601&book_id=${BID}`);
+    const fixedMsg = "成品已清理，正在重新生成，预计需要几分钟，可以直接退出页面，生成完成后邮件通知，请留意邮箱信息。";
+    const taskId = cl2.data.task_id || "";
+    const batchId = taskId ? await sqlVal("SELECT id FROM wm_batches WHERE plan_id=?", ["regen:" + taskId]) : "";
+    rec("㊿ 阶段1 成品被清理：领取返回 REGEN_REQUIRED + 派 Actions",
+      cl2.status === 409 && cl2.data.code === "REGEN_REQUIRED" && cl2.data.message === fixedMsg &&
+      !!taskId && !!batchId && lastDispatch && lastDispatch.url.includes("watermark_poc.yml"),
+      cl2.ms, `task=${taskId ? taskId.slice(0, 8) : ""} batch=${batchId ? String(batchId).slice(0, 8) : ""}`);
+
+    /* 模拟 Actions 重打完成回调（单 QQ 单版本 + 重打后 created_at 重置 + 发专用码邮件） */
+    const actTok = await makeToken(env, "act", batchId, 900);
+    const cbRes = await call("POST", "/internal/callback", {
+      batch_id: batchId, status: "done",
+      records: [{ watermark_id: "wm-arch-601", qq: TQQ, r2_key: "out/regen-601.epub", size: 1234,
+        keys: { chaos_seed: 0.11, chaos_mu: 0.22, css_key: "css-test", lsb_key: "lsb-test" } }],
+    }, { "X-Act-Token": actTok });
+    const tState = await sqlVal("SELECT status FROM regen_tasks WHERE id=?", [taskId]);
+    const tNotify = await sqlVal("SELECT notified_at FROM regen_tasks WHERE id=?", [taskId]);
+    const rcN = Number(await sqlVal("SELECT COUNT(*) FROM regen_codes WHERE task_id=?", [taskId]));
+    const mlN = Number(await sqlVal("SELECT COUNT(*) FROM mail_logs WHERE qq=?", [TQQ]));
+    const newKey = await sqlVal("SELECT r2_key FROM files WHERE admin_id=1 AND qq=? AND version_id=?", [TQQ, VID]);
+    rec("㊿ 阶段1 重打回调：任务完成 + 专用码 + 邮件 + 成品回 R2",
+      cbRes.status === 200 && tState === "done" && !!tNotify && rcN === 1 && mlN >= 1 && newKey === "out/regen-601.epub",
+      cbRes.ms, `task=${tState} notify=${!!tNotify} codes=${rcN} mails=${mlN} key=${newKey}`);
+
+    /* 固定一个已知码 111111 便于验证（真实生产码只存 hash，测试环境才覆盖 hash） */
+    const salt = "testsalt";
+    const hash = createHash("sha256").update(salt + ":111111").digest("hex");
+    await bootSql("UPDATE regen_codes SET code_hash=?, salt=? WHERE task_id=?", [hash, salt, taskId]);
+    const badV = await reader("POST", "/api/regen/verify", { qq: TQQ, book_id: BID, code: "000000" });
+    const ver = await reader("POST", "/api/regen/verify", { qq: TQQ, book_id: BID, code: "111111" });
+    rec("㊿ 阶段1 重生成专用码：错码计数 + 正确码签发 grant",
+      badV.status === 400 && ver.status === 200 && ver.data.ok && !!ver.data.regen_grant && ver.data.task_id === taskId,
+      ver.ms, `bad=${badV.status} ok=${ver.status}`);
+
+    bucket.set("out/regen-601.epub", { bytes: new Uint8Array(1234).fill(9) });
+    const usesBefore = Number(await sqlVal("SELECT IFNULL(SUM(uses),0) FROM code_uses WHERE code_id=(SELECT id FROM claim_codes WHERE book_id=? LIMIT 1)", [BID]));
+    const rgPath = `/api/claim?qq=${TQQ}&book_id=${BID}&regen_grant=${encodeURIComponent(ver.data.regen_grant)}&regen_task=${encodeURIComponent(taskId)}`;
+    const rgClaim = await reader("GET", rgPath);
+    const rgUrl = (rgClaim.data.versions || [])[0] && rgClaim.data.versions[0].url || "";
+    const rgDl = rgUrl ? await reader("GET", rgUrl.replace("https://poc.local", "")) : { status: 0, data: { _bytes: 0 } };
+    const rcUses = Number(await sqlVal("SELECT uses FROM regen_codes WHERE task_id=?", [taskId]));
+    const usesAfter = Number(await sqlVal("SELECT IFNULL(SUM(uses),0) FROM code_uses WHERE code_id=(SELECT id FROM claim_codes WHERE book_id=? LIMIT 1)", [BID]));
+    rec("㊿ 阶段1 重生成码验证后下载：不占原 5 次额度 + 单任务计次",
+      rgClaim.status === 200 && rgClaim.data.regen === true && rgUrl.includes("rg=") &&
+      rgDl.status === 200 && rgDl.data._bytes === 1234 && rcUses === 1 && usesAfter === usesBefore,
+      rgDl.ms, `claim=${rgClaim.status} dl=${rgDl.status} rcUses=${rcUses} codeUses=${usesBefore}->${usesAfter}`);
+
+    const otherQq = await reader("GET", `/api/claim?qq=123459999&book_id=${BID}&regen_grant=${encodeURIComponent(ver.data.regen_grant)}&regen_task=${encodeURIComponent(taskId)}`);
+    rec("㊿ 阶段1 重生成 grant 不能换 QQ 使用", otherQq.status === 403, otherQq.ms, `status=${otherQq.status}`);
+
+    const ar = await call("GET", "/api/admin/archive");
+    const st = await call("GET", "/api/admin/storage");
+    const sv = await call("POST", "/api/admin/archive/settings", { archive_n_days: 9, regen_enabled: true });
+    const bm1 = await call("POST", "/api/admin/archive/book", { book_id: BID, archive_mode: "off" });
+    const bm2 = await call("POST", "/api/admin/archive/book", { book_id: BID, archive_mode: "custom", archive_n_days: 5 });
+    const bm3 = await call("POST", "/api/admin/archive/book", { book_id: BID, archive_mode: "inherit" });
+    await call("POST", "/api/admin/archive/settings", { archive_n_days: 7, regen_enabled: true });
+    rec("㊿ 阶段1 管理端：归档总览/存储流量/全局设置/按书三态",
+      ar.status === 200 && ar.data.ok && (ar.data.tasks || []).some((x) => x.id === taskId) &&
+      st.status === 200 && st.data.ok && st.data.b2 && st.data.b2.ready &&
+      st.data.r2 && st.data.r2.prefixes && st.data.traffic && st.data.traffic.ok === false &&
+      sv.data.ok && sv.data.cfg.archive_n_days === 9 &&
+      bm1.data.ok && bm1.data.archive_mode === "off" &&
+      bm2.data.ok && bm2.data.archive_n_days === 5 && bm3.data.ok && bm3.data.archive_mode === "inherit",
+      ar.ms, `tasks=${(ar.data.tasks || []).length} b2_ready=${st.data.b2 && st.data.b2.ready}`);
+
+    const src3 = readFileSync(new URL("./worker_poc.js", import.meta.url), "utf8");
+    rec("㊿ 阶段1 静态：B2 签名/回源/重生成邮件/归档页",
+      src3.includes("async function ensureArchive") && src3.includes("async function b2Open") &&
+      src3.includes("REGEN_REQUIRED") && src3.includes("【通知】您的书已重新生成完成") &&
+      src3.includes("领取码24小时内有效") && src3.includes("b2_archive.yml") &&
+      src3.includes('id="tab-archive"') && src3.includes("function loadArchive"),
+      undefined, "B2 签名/回源/重生成邮件/归档页");
+  }
 
   /* 2026-12-11 D6 端到端：登出后旧 cookie 立即失效（必须放最后，ver+1 会影响后续登录） */
   {
