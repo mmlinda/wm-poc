@@ -1293,6 +1293,780 @@ async function ensureCatalog(env) {
   _catalogReady = true;
 }
 
+/* ---------- 2026-12-26：运维底座（审计日志 / 备份 / 封面缩略图 / 封面体检） ---------- */
+let _opsReady = false;
+async function ensureOps(env) {
+  if (_opsReady) return;
+  await sql(env, `CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER DEFAULT 1,
+      action TEXT NOT NULL, target TEXT DEFAULT '', detail TEXT DEFAULT '',
+      ip TEXT DEFAULT '', created_at TEXT DEFAULT (datetime('now')))`);
+  try { await sql(env, "CREATE INDEX IF NOT EXISTS ix_audit_created ON audit_logs(id DESC)"); } catch (_) { /* 忽略 */ }
+  _opsReady = true;
+}
+async function auditLog(env, action, target, detail, req, adminId) {
+  try {
+    await ensureOps(env);
+    const ipRaw = (req && req.headers &&
+      (req.headers.get("CF-Connecting-IP") || req.headers.get("X-Forwarded-For") || "")) || "";
+    const ip = String(ipRaw).split(",")[0].trim().slice(0, 64);
+    await sql(env,
+      "INSERT INTO audit_logs(admin_id,action,target,detail,ip,created_at) VALUES(?,?,?,?,?,datetime('now'))",
+      [Number(adminId || 1), String(action || "").slice(0, 40),
+       String(target == null ? "" : target).slice(0, 120),
+       String(detail == null ? "" : detail).slice(0, 300), ip]);
+  } catch (_) { /* 审计失败不影响主流程 */ }
+}
+
+/* 封面地址 → 缩略图地址：/c/book-10 → /c/t-book-10（保留 ?v= 缓存参数）；外链原样返回 */
+/* ================= 阶段 1：冷归档 / B2 回源 / 实时重生成 ================= */
+let _archReady = false;
+const ARCH_DEFAULTS = {
+  archive_enabled: "1",
+  archive_n_days: "7",
+  b2_soft_limit_bytes: "9663676416",      // 9.0 GiB：触发滚动清理
+  b2_hard_limit_bytes: "10200547328",     // 9.5 GiB：停止新归档
+  b2_target_bytes: "9126805504",          // 8.5 GiB：滚动清理目标
+  b2_usage_bytes: "0",
+  b2_usage_at: "",
+  regen_enabled: "1",
+  regen_code_hours: "24",
+  regen_daily_per_book: "1",
+  regen_download_cap: "5",
+};
+async function ensureArchive(env) {
+  if (_archReady) return;
+  await sqlMany(env, [
+    { q: `CREATE TABLE IF NOT EXISTS file_archive (
+        file_id INTEGER PRIMARY KEY,
+        book_id INTEGER NOT NULL,
+        version_id INTEGER NOT NULL,
+        r2_key TEXT NOT NULL UNIQUE,
+        b2_key TEXT NOT NULL DEFAULT '',
+        bytes INTEGER NOT NULL DEFAULT 0,
+        sha256 TEXT,
+        etag TEXT DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT DEFAULT '',
+        verified_at TEXT, archived_at TEXT, purged_at TEXT, purge_reason TEXT,
+        last_access_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')))`, args: [] },
+    { q: "CREATE INDEX IF NOT EXISTS ix_fa_state ON file_archive(state, updated_at)", args: [] },
+    { q: "CREATE INDEX IF NOT EXISTS ix_fa_book ON file_archive(book_id, archived_at)", args: [] },
+    { q: `CREATE TABLE IF NOT EXISTS regen_tasks (
+        id TEXT PRIMARY KEY,
+        admin_id INTEGER NOT NULL,
+        book_id INTEGER NOT NULL,
+        qq TEXT NOT NULL,
+        version_ids TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        batch_id TEXT DEFAULT '',
+        batch_ids TEXT DEFAULT '[]',
+        error TEXT DEFAULT '',
+        notified_at TEXT,
+        requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+        started_at TEXT, finished_at TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')))`, args: [] },
+    { q: "CREATE INDEX IF NOT EXISTS ix_rt_qq_book ON regen_tasks(admin_id, qq, book_id, status)", args: [] },
+    { q: "CREATE INDEX IF NOT EXISTS ix_rt_status ON regen_tasks(status, updated_at)", args: [] },
+    { q: `CREATE TABLE IF NOT EXISTS regen_codes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL UNIQUE,
+        admin_id INTEGER NOT NULL,
+        book_id INTEGER NOT NULL,
+        qq TEXT NOT NULL,
+        code_hash TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        used_at TEXT,
+        uses INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')))`, args: [] },
+    { q: "CREATE INDEX IF NOT EXISTS ix_rc_lookup ON regen_codes(admin_id, book_id, qq, expires_at)", args: [] },
+  ]);
+  for (const col of [
+    "ALTER TABLE books ADD COLUMN archive_mode TEXT NOT NULL DEFAULT 'inherit'",
+    "ALTER TABLE books ADD COLUMN archive_n_days INTEGER",
+    "ALTER TABLE file_archive ADD COLUMN etag TEXT DEFAULT ''",
+    "ALTER TABLE regen_tasks ADD COLUMN batch_ids TEXT DEFAULT '[]'",
+    "ALTER TABLE regen_codes ADD COLUMN uses INTEGER NOT NULL DEFAULT 0",
+  ]) {
+    try { await sql(env, col); } catch (_) { /* 已存在 */ }
+  }
+  await sqlMany(env, Object.keys(ARCH_DEFAULTS).map((k) => ({
+    q: `INSERT OR IGNORE INTO app_config(k,v,updated_at) VALUES(?,?,datetime('now'))`,
+    args: [k, String(ARCH_DEFAULTS[k])],
+  })));
+  _archReady = true;
+}
+async function archCfg(env) {
+  await ensureArchive(env);
+  const rows = rowsToObjs(await sql(env,
+    "SELECT k,v FROM app_config WHERE k IN (" + Object.keys(ARCH_DEFAULTS).map(() => "?").join(",") + ")",
+    Object.keys(ARCH_DEFAULTS)));
+  const m = Object.assign({}, ARCH_DEFAULTS);
+  for (const r of rows) m[String(r.k)] = r.v;
+  return {
+    archive_enabled: String(m.archive_enabled) !== "0",
+    archive_n_days: Math.max(1, Math.min(365, Number(m.archive_n_days) || 7)),
+    b2_soft_limit_bytes: Number(m.b2_soft_limit_bytes) || 9663676416,
+    b2_hard_limit_bytes: Number(m.b2_hard_limit_bytes) || 10200547328,
+    b2_target_bytes: Number(m.b2_target_bytes) || 9126805504,
+    b2_usage_bytes: Math.max(0, Number(m.b2_usage_bytes) || 0),
+    b2_usage_at: String(m.b2_usage_at || ""),
+    regen_enabled: String(m.regen_enabled) !== "0",
+    regen_code_hours: Math.max(1, Math.min(168, Number(m.regen_code_hours) || 24)),
+    regen_daily_per_book: Math.max(1, Math.min(20, Number(m.regen_daily_per_book) || 1)),
+    regen_download_cap: Math.max(1, Math.min(50, Number(m.regen_download_cap) || 5)),
+  };
+}
+async function saveArchCfg(env, patch) {
+  const stmts = [];
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (!(k in ARCH_DEFAULTS)) continue;
+    stmts.push({
+      q: `INSERT INTO app_config(k,v,updated_at) VALUES(?,?,datetime('now'))
+          ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=datetime('now')`,
+      args: [k, String(v)],
+    });
+  }
+  if (stmts.length) await sqlMany(env, stmts);
+}
+function b2KeyOf(r2Key) { return r2Key ? ("archive/" + String(r2Key)) : ""; }
+function b2Ready(env) {
+  return !!(env && env.B2_ENDPOINT && env.B2_BUCKET && env.B2_KEY_ID && env.B2_APP_KEY);
+}
+const _B2_EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const _b2Enc = new TextEncoder();
+function _b2Hex(buf) {
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function _rfc3986(s) {
+  return encodeURIComponent(String(s)).replace(/[!'()*]/g,
+    (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+}
+async function _hmacBytes(keyBytes, msg) {
+  const k = await crypto.subtle.importKey("raw", keyBytes,
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k,
+    typeof msg === "string" ? _b2Enc.encode(msg) : msg));
+}
+async function b2Target(env, method, key, range) {
+  const endpoint = String(env.B2_ENDPOINT || "").replace(/\/+$/, "");
+  const host = new URL(endpoint).host;
+  const bucket = String(env.B2_BUCKET || "");
+  const region = String(env.B2_REGION || "us-east-005");
+  const path = "/" + _rfc3986(bucket) + "/" + String(key).split("/").map(_rfc3986).join("/");
+  const d = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  const ds = d.slice(0, 8);
+  const h = { host, "x-amz-content-sha256": _B2_EMPTY_SHA, "x-amz-date": d };
+  if (range) h["range"] = String(range);
+  const names = Object.keys(h).sort();
+  const creq = [method, path, "", names.map((k) => k + ":" + h[k] + "\n").join(""), names.join(";"), _B2_EMPTY_SHA].join("\n");
+  const scope = ds + "/" + region + "/s3/aws4_request";
+  const digest = _b2Hex(await crypto.subtle.digest("SHA-256", _b2Enc.encode(creq)));
+  const sts = ["AWS4-HMAC-SHA256", d, scope, digest].join("\n");
+  let k = await _hmacBytes(_b2Enc.encode("AWS4" + String(env.B2_APP_KEY || "")), ds);
+  k = await _hmacBytes(k, region);
+  k = await _hmacBytes(k, "s3");
+  k = await _hmacBytes(k, "aws4_request");
+  const sig = _b2Hex(await _hmacBytes(k, sts));
+  const auth = "AWS4-HMAC-SHA256 Credential=" + env.B2_KEY_ID + "/" + scope +
+    ", SignedHeaders=" + names.join(";") + ", Signature=" + sig;
+  const headers = { "x-amz-content-sha256": _B2_EMPTY_SHA, "x-amz-date": d, authorization: auth };
+  if (range) headers["range"] = String(range);
+  return { url: endpoint + path, headers };
+}
+async function b2FetchOnce(env, method, key, opts) {
+  const o = opts || {};
+  const t = await b2Target(env, method, key, o.range || "");
+  return fetch(t.url, { method, headers: t.headers });
+}
+async function b2Head(env, key) {
+  try {
+    const r = await b2FetchOnce(env, "HEAD", key, {});
+    return { ok: r.ok, status: r.status, size: Number(r.headers.get("content-length") || 0),
+             etag: String(r.headers.get("etag") || "").replace(/"/g, "") };
+  } catch (e) { return { ok: false, status: 0, error: String((e && e.message) || e).slice(0, 160) }; }
+}
+async function b2Delete(env, key) {
+  if (!key) return { ok: true, status: 404 };
+  try {
+    const r = await b2FetchOnce(env, "DELETE", key, {});
+    return { ok: r.ok || r.status === 404, status: r.status };
+  } catch (e) { return { ok: false, status: 0, error: String((e && e.message) || e).slice(0, 160) }; }
+}
+async function b2Open(env, key, range) {
+  let lastErr = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await b2FetchOnce(env, "GET", key, range ? { range } : {});
+      if ((r.status >= 500 || r.status === 429) && attempt === 0) {
+        try { await r.body?.cancel(); } catch (_) { /* ignore */ }
+        lastErr = "b2 " + r.status;
+        await new Promise((ok) => setTimeout(ok, 250));
+        continue;
+      }
+      return r;
+    } catch (e) {
+      lastErr = String((e && e.message) || e).slice(0, 160);
+      if (attempt === 0) { await new Promise((ok) => setTimeout(ok, 250)); continue; }
+    }
+  }
+  return { ok: false, status: 502, error: lastErr, headers: new Headers(), body: null, text: async () => lastErr };
+}
+function effArchiveN(cfg, b) {
+  if (String((b && b.archive_mode) || "inherit") === "off") return 0;
+  if (String(b.archive_mode) === "custom" && Number(b.archive_n_days) > 0) return Number(b.archive_n_days);
+  return Number(cfg.archive_n_days || 7);
+}
+async function archivePlan(env, opt) {
+  await ensureArchive(env);
+  const o = opt || {};
+  const cfg = await archCfg(env);
+  const manual = !!o.manual;
+  const ids = (o.file_ids || []).map(Number).filter(Boolean).slice(0, 500);
+  const bids = (o.book_ids || []).map(Number).filter(Boolean).slice(0, 200);
+  const limit = Math.max(1, Math.min(500, Number(o.limit) || 200));
+  const where = [
+    "f.admin_id=1",
+    "v.is_current=1", "v.kind<>'custom'",
+    "f.r2_key<>''",
+    "b.archive_mode<>'off'",
+    "(fa.state IS NULL OR fa.state='failed')",
+    "NOT EXISTS (SELECT 1 FROM wm_batches wb WHERE wb.book_id=f.book_id AND wb.status IN ('queued','running'))",
+    "NOT EXISTS (SELECT 1 FROM regen_tasks rt WHERE rt.admin_id=f.admin_id AND rt.book_id=f.book_id AND rt.qq=f.qq AND rt.status IN ('queued','running'))",
+  ];
+  const args = [];
+  if (o.retry_failed) where.push("fa.state='failed'");
+  if (manual) {
+    if (ids.length) { where.push("f.id IN (" + ids.map(() => "?").join(",") + ")"); args.push(...ids); }
+    if (bids.length) { where.push("f.book_id IN (" + bids.map(() => "?").join(",") + ")"); args.push(...bids); }
+    if (!ids.length && !bids.length) return { ok: false, error: "手动归档需指定书或文件" };
+  } else {
+    if (!cfg.archive_enabled) return { ok: true, files: [], count: 0, bytes: 0 };
+    where.push("(julianday('now')-julianday(f.created_at)) >= (CASE WHEN b.archive_mode='custom' AND b.archive_n_days IS NOT NULL THEN b.archive_n_days ELSE ? END)");
+    args.push(cfg.archive_n_days);
+  }
+  const rows = rowsToObjs(await sql(env,
+    `SELECT f.id AS file_id, f.book_id, f.version_id, f.qq, f.r2_key, f.size AS bytes,
+            v.is_current, v.kind, b.title, b.archive_mode, b.archive_n_days
+       FROM files f
+       JOIN books b ON b.id=f.book_id
+       JOIN book_versions v ON v.id=f.version_id
+       LEFT JOIN file_archive fa ON fa.file_id=f.id
+      WHERE ${where.join(" AND ")}
+      ORDER BY f.id LIMIT ${limit}`, args));
+  const files = rows.map((r) => ({
+    file_id: Number(r.file_id), book_id: Number(r.book_id), version_id: Number(r.version_id),
+    qq: String(r.qq || ""), r2_key: String(r.r2_key || ""),
+    b2_key: b2KeyOf(r.r2_key), bytes: Number(r.bytes || 0), title: String(r.title || ""),
+  }));
+  if (files.length) {
+    await sqlMany(env, files.map((f) => ({
+      q: `INSERT INTO file_archive(file_id,book_id,version_id,r2_key,b2_key,bytes,state,attempts,last_error,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,'pending',1,'',datetime('now'),datetime('now'))
+          ON CONFLICT(file_id) DO UPDATE SET
+            b2_key=excluded.b2_key, bytes=excluded.bytes, state='pending',
+            attempts=file_archive.attempts+1, last_error='', updated_at=datetime('now')`,
+      args: [f.file_id, f.book_id, f.version_id, f.r2_key, f.b2_key, f.bytes],
+    })));
+  }
+  return { ok: true, files, count: files.length, bytes: files.reduce((a, f) => a + f.bytes, 0),
+           b2_usage: cfg.b2_usage_bytes, soft: cfg.b2_soft_limit_bytes, hard: cfg.b2_hard_limit_bytes };
+}
+async function archivePurgeRows(env, rows, reason) {
+  let purged = 0, bytes = 0, failed = 0;
+  for (const r of rows) {
+    const key = String(r.b2_key || "");
+    if (key && b2Ready(env)) {
+      const d = await b2Delete(env, key);
+      if (!d.ok) { failed++; continue; }
+    }
+    await sql(env,
+      `UPDATE file_archive SET state='purged', purged_at=datetime('now'), purge_reason=?, updated_at=datetime('now')
+        WHERE file_id=?`, [String(reason || "manual"), Number(r.file_id)]);
+    purged++; bytes += Number(r.bytes || 0);
+  }
+  return { purged, bytes, failed };
+}
+async function archiveRollingPurge(env) {
+  await ensureArchive(env);
+  const cfg = await archCfg(env);
+  let used = cfg.b2_usage_bytes;
+  if (used < cfg.b2_soft_limit_bytes) return { ok: true, purged: 0, freed: 0, used };
+  const rows = rowsToObjs(await sql(env,
+    `SELECT file_id, b2_key, bytes FROM file_archive
+      WHERE state='r2_deleted' ORDER BY IFNULL(archived_at, updated_at) ASC LIMIT 200`));
+  let purged = 0, freed = 0, failed = 0;
+  for (const r of rows) {
+    if (used < cfg.b2_target_bytes) break;
+    const key = String(r.b2_key || "");
+    if (key && b2Ready(env)) {
+      const d = await b2Delete(env, key);
+      if (!d.ok) { failed++; continue; }
+    }
+    await sql(env,
+      `UPDATE file_archive SET state='purged', purged_at=datetime('now'), purge_reason='rolling_b2_full', updated_at=datetime('now')
+        WHERE file_id=?`, [Number(r.file_id)]);
+    used = Math.max(0, used - Number(r.bytes || 0));
+    purged++; freed += Number(r.bytes || 0);
+  }
+  await saveArchCfg(env, { b2_usage_bytes: used, b2_usage_at: new Date().toISOString().slice(0, 19).replace("T", " ") });
+  return { ok: true, purged, freed, failed, used };
+}
+async function oldVersionPurge(env) {
+  await ensureArchive(env);
+  const rows = rowsToObjs(await sql(env,
+    `SELECT f.id, f.r2_key, f.size, fa.b2_key, fa.state AS fa_state
+       FROM files f
+       JOIN book_versions v ON v.id=f.version_id
+       LEFT JOIN file_archive fa ON fa.file_id=f.id
+      WHERE f.admin_id=1 AND v.is_current=0 AND f.r2_key<>''
+        AND (fa.file_id IS NULL OR fa.state<>'purged' OR IFNULL(fa.purge_reason,'')<>'old_version')
+      ORDER BY f.id LIMIT 500`));
+  let purged = 0, freed = 0, failed = 0;
+  for (const r of rows) {
+    try {
+      let exists = false;
+      try { exists = !!(await env.BUCKET.head(r.r2_key)); } catch (_) { exists = false; }
+      if (exists) await env.BUCKET.delete(r.r2_key);
+      if (r.b2_key && b2Ready(env)) {
+        const d = await b2Delete(env, r.b2_key);
+        if (!d.ok) { failed++; continue; }
+      }
+      const sz = Number(r.size || 0);
+      if (exists) {
+        await sql(env,
+          "UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-1), updated_at=datetime('now') WHERE id=1",
+          [sz]);
+        freed += sz;
+      }
+      await sql(env, "DELETE FROM file_archive WHERE r2_key=? AND file_id<>?", [String(r.r2_key || ""), Number(r.id)]);
+      await sql(env,
+        `INSERT INTO file_archive(file_id,book_id,version_id,r2_key,b2_key,bytes,state,purged_at,purge_reason,created_at,updated_at)
+         SELECT f.id,f.book_id,f.version_id,f.r2_key,'',f.size,'purged',datetime('now'),'old_version',datetime('now'),datetime('now')
+           FROM files f WHERE f.id=?
+         ON CONFLICT(file_id) DO UPDATE SET state='purged', purged_at=datetime('now'),
+           purge_reason='old_version', b2_key='', updated_at=datetime('now')`, [Number(r.id)]);
+      purged++;
+    } catch (_) { failed++; }
+  }
+  return { ok: true, purged, freed, failed };
+}
+async function blocklistPurgeAll(env, adminId, qqs) {
+  await ensureArchive(env);
+  if (!qqs.length) return { ok: true, people: 0, purged: 0, freed: 0 };
+  const ph = qqs.map(() => "?").join(",");
+  const rows = rowsToObjs(await sql(env,
+    `SELECT f.id, f.r2_key, f.size, f.book_id, f.version_id, f.qq, fa.b2_key, fa.state AS fa_state
+       FROM files f LEFT JOIN file_archive fa ON fa.file_id=f.id
+      WHERE f.admin_id=? AND f.qq IN (${ph})`, [adminId, ...qqs]));
+  let purged = 0, freed = 0, failed = 0;
+  for (const r of rows) {
+    try {
+      let exists = false;
+      try { exists = !!(await env.BUCKET.head(r.r2_key)); } catch (_) { exists = false; }
+      if (exists) await env.BUCKET.delete(r.r2_key);
+      const bkey = r.b2_key || b2KeyOf(r.r2_key);
+      if (bkey && b2Ready(env) && r.fa_state && r.fa_state !== "purged") {
+        const d = await b2Delete(env, bkey);
+        if (!d.ok) { failed++; continue; }
+      }
+      if (exists) {
+        await sql(env,
+          "UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-1), updated_at=datetime('now') WHERE id=1",
+          [Number(r.size || 0)]);
+        freed += Number(r.size || 0);
+      }
+      await sql(env, "DELETE FROM file_archive WHERE r2_key=? AND file_id<>?", [String(r.r2_key || ""), Number(r.id)]);
+      await sql(env,
+        `INSERT INTO file_archive(file_id,book_id,version_id,r2_key,b2_key,bytes,state,purged_at,purge_reason,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,'purged',datetime('now'),'blocklist',datetime('now'),datetime('now'))
+         ON CONFLICT(file_id) DO UPDATE SET state='purged', purged_at=datetime('now'),
+           purge_reason='blocklist', b2_key=excluded.b2_key, updated_at=datetime('now')`,
+        [Number(r.id), Number(r.book_id || 0), Number(r.version_id || 0), String(r.r2_key || ""),
+         String(bkey || ""), Number(r.size || 0)]);
+      purged++;
+    } catch (_) { failed++; }
+  }
+  if (purged) {
+    const objs = rows.length;
+    if (objs) { /* 账本已逐条扣减；对象数按实际存在的对象扣 */ }
+  }
+  return { ok: failed === 0, people: qqs.length, purged, freed, failed };
+}
+function regenMail(code, hours) {
+  const subject = "【通知】您的书已重新生成完成";
+  const text = `请回到原领取页面使用领取码${code}下载，领取码24小时内有效，请及时下载。\n\n此邮件由系统自动生成，无需回复；如果这不是你本人的操作，请忽略此邮件。`;
+  const html = `<!doctype html><html><body style="margin:0;padding:24px 12px;background:#f6f7fb;
+font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;color:#1a1a1c">
+<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:520px;margin:0 auto">
+<tr><td style="background:#ffffff;border:1px solid #ececf0;border-radius:16px;padding:26px 24px">
+  <div style="font-size:13px;color:#6b6b73;letter-spacing:.04em">${MAIL_BRAND}</div>
+  <h1 style="margin:10px 0 6px;font-size:19px;font-weight:600">【通知】您的书已重新生成完成</h1>
+  <p style="margin:0 0 16px;font-size:14px;line-height:1.75;color:#3a3a40">请回到原领取页面使用领取码：</p>
+  <div style="margin:0 0 16px;padding:16px;background:#f4f7ff;border:1px solid #dfe7ff;border-radius:12px;
+    text-align:center;font-size:30px;font-weight:700;letter-spacing:8px;color:#1f4fb8;
+    font-family:ui-monospace,Menlo,Consolas,monospace">${code}</div>
+  <p style="margin:0 0 6px;font-size:14px;line-height:1.75;color:#3a3a40">下载，领取码 <b>${Number(hours) || 24} 小时</b>内有效，请及时下载。</p>
+  <p style="margin:18px 0 0;padding-top:14px;border-top:1px solid #f0f0f3;font-size:12px;
+    line-height:1.7;color:#9a9aa2">此邮件由系统自动生成，无需回复；如果这不是你本人的操作，请忽略此邮件。</p>
+</td></tr></table></body></html>`;
+  return { subject, html, text };
+}
+async function regenIssueCodeAndMail(env, taskId) {
+  const t = rowsToObjs(await sql(env, "SELECT * FROM regen_tasks WHERE id=?", [taskId]))[0];
+  if (!t) return { ok: false, error: "task not found" };
+  const cfg = await archCfg(env);
+  const code = genOtp();
+  const salt = otpSalt();
+  const exp = new Date(Date.now() + cfg.regen_code_hours * 3600 * 1000).toISOString().replace("T", " ").slice(0, 19);
+  const hash = await otpHash(code, salt);
+  await sql(env,
+    `INSERT INTO regen_codes(task_id,admin_id,book_id,qq,code_hash,salt,expires_at,attempts,uses,created_at)
+     VALUES(?,?,?,?,?,?,?,0,0,datetime('now'))
+     ON CONFLICT(task_id) DO UPDATE SET code_hash=excluded.code_hash, salt=excluded.salt,
+       expires_at=excluded.expires_at, attempts=0, used_at=NULL, uses=0, created_at=datetime('now')`,
+    [taskId, Number(t.admin_id), Number(t.book_id), String(t.qq), hash, salt, exp]);
+  const mail = regenMail(code, cfg.regen_code_hours);
+  const r = await sendMail(env, { to: `${t.qq}@qq.com`, subject: mail.subject, html: mail.html, text: mail.text });
+  try {
+    await sql(env,
+      `INSERT INTO mail_logs(id,admin_id,book_id,qq,provider,ok,err,day)
+       VALUES(?,?,?,?,?,?,?,?)`,
+      [crypto.randomUUID(), Number(t.admin_id), Number(t.book_id), String(t.qq),
+       r.provider || "", r.ok ? 1 : 0, r.ok ? "" : String(r.error || "").slice(0, 200), bjDayKey()]);
+  } catch (_) { /* 日志失败不影响 */ }
+  if (r.ok) {
+    await sql(env,
+      "UPDATE regen_tasks SET notified_at=datetime('now'), error='', updated_at=datetime('now') WHERE id=?",
+      [taskId]);
+  } else {
+    await sql(env,
+      "UPDATE regen_tasks SET error=?, updated_at=datetime('now') WHERE id=?",
+      [("通知发送失败: " + String(r.error || "")).slice(0, 200), taskId]);
+  }
+  return { ok: !!r.ok, provider: r.provider || "", error: r.error || "" };
+}
+async function regenOnPlanTerminal(env, planId) {
+  if (!String(planId || "").startsWith("regen:")) return { ok: true, skipped: true };
+  const taskId = String(planId).slice(6);
+  const t = rowsToObjs(await sql(env, "SELECT * FROM regen_tasks WHERE id=?", [taskId]))[0];
+  if (!t) return { ok: true, skipped: true };
+  if (t.status === "done" || t.status === "failed") return { ok: true, skipped: true };
+  const bs = rowsToObjs(await sql(env, "SELECT status FROM wm_batches WHERE plan_id=?", [planId]));
+  if (!bs.length || bs.some((b) => b.status === "queued" || b.status === "running")) return { ok: true, waiting: true };
+  if (bs.some((b) => b.status === "failed")) {
+    await sql(env,
+      "UPDATE regen_tasks SET status='failed', error='重生成任务失败，请稍后重试或联系发放人', finished_at=datetime('now'), updated_at=datetime('now') WHERE id=?",
+      [taskId]);
+    return { ok: true, failed: true };
+  }
+  await sql(env,
+    "UPDATE regen_tasks SET status='done', finished_at=datetime('now'), error='', updated_at=datetime('now') WHERE id=?",
+    [taskId]);
+  await regenIssueCodeAndMail(env, taskId);
+  return { ok: true, done: true };
+}
+async function regenCreateTask(env, adminId, bookId, qq, versionIds) {
+  await ensureArchive(env);
+  const cfg = await archCfg(env);
+  if (!cfg.regen_enabled) return { ok: false, code: "REGEN_DISABLED", error: "重生成暂未开启" };
+  const vids = [...new Set((versionIds || []).map(Number).filter(Boolean))];
+  if (!vids.length) return { ok: false, code: "NO_VERSION" };
+  const existing = rowsToObjs(await sql(env,
+    `SELECT * FROM regen_tasks WHERE admin_id=? AND book_id=? AND qq=?
+        AND status IN ('queued','running','done') ORDER BY created_at DESC LIMIT 1`,
+    [adminId, bookId, qq]))[0];
+  if (existing) {
+    if (existing.status !== "done") return { ok: true, task: existing, reused: true };
+    const rc = rowsToObjs(await sql(env,
+      "SELECT expires_at, (expires_at <= datetime('now')) AS expired FROM regen_codes WHERE task_id=?",
+      [existing.id]))[0];
+    if (rc && Number(rc.expired) !== 1) return { ok: true, task: existing, reused: true };
+  }
+  const cnt = Number(rowsToObjs(await sql(env,
+    `SELECT COUNT(*) AS n FROM regen_tasks
+      WHERE admin_id=? AND book_id=? AND qq=?
+        AND date(requested_at,'+8 hours')=date('now','+8 hours')`,
+    [adminId, bookId, qq]))[0]?.n || 0);
+  if (cnt >= cfg.regen_daily_per_book) {
+    return { ok: false, code: "REGEN_DAILY_LIMIT", error: "今日重生成次数已用完，请联系发放人" };
+  }
+  const taskId = crypto.randomUUID();
+  await sql(env,
+    `INSERT INTO regen_tasks(id,admin_id,book_id,qq,version_ids,status,batch_ids,requested_at,created_at,updated_at)
+     VALUES(?,?,?,?,?,'queued','[]',datetime('now'),datetime('now'),datetime('now'))`,
+    [taskId, adminId, bookId, qq, JSON.stringify(vids)]);
+  const batches = [];
+  for (const vid of vids) {
+    const v = rowsToObjs(await sql(env,
+      "SELECT id,is_current,kind FROM book_versions WHERE id=? AND book_id=?", [vid, bookId]))[0];
+    if (!v || Number(v.is_current) !== 1 || String(v.kind || "") === "custom") continue;
+    const batchId = crypto.randomUUID();
+    await sql(env,
+      `INSERT INTO wm_batches(id,admin_id,book_id,total,status,queued_at,created_at,updated_at,dedup_key,qqs,plan_id,version_id)
+       VALUES(?,?,?,1,'queued',datetime('now'),datetime('now'),datetime('now'),?,?,?,?)`,
+      [batchId, adminId, bookId, `regen:${taskId}:${vid}`, JSON.stringify([qq]), `regen:${taskId}`, vid]);
+    batches.push({ batchId, vid });
+  }
+  if (!batches.length) {
+    await sql(env,
+      "UPDATE regen_tasks SET status='failed', error='没有可重生成的版本', updated_at=datetime('now') WHERE id=?",
+      [taskId]);
+    return { ok: false, code: "NO_VERSION", error: "没有可重生成的版本" };
+  }
+  let sent = 0; const errs = [];
+  for (const b of batches) {
+    try {
+      const cb = await makeToken(env, "act", b.batchId, 1800);
+      const d = await dispatch(env, b.batchId, cb, "");
+      if (d && d.ok) sent++;
+      else errs.push("dispatch " + (d && d.status || 0));
+    } catch (e) { errs.push(String((e && e.message) || e).slice(0, 120)); }
+  }
+  const okDispatch = sent > 0;
+  const bIds = batches.map((b) => b.batchId);
+  await sql(env,
+    "UPDATE regen_tasks SET batch_ids=?, status=?, error=?, updated_at=datetime('now') WHERE id=?",
+    [JSON.stringify(bIds), okDispatch ? "queued" : "failed", errs.join("; ").slice(0, 300), taskId]);
+  return {
+    ok: okDispatch,
+    task: { id: taskId, status: okDispatch ? "queued" : "failed", version_ids: JSON.stringify(vids) },
+    reused: false,
+  };
+}
+async function regenVerifyCode(env, adminId, bookId, qq, code) {
+  await ensureArchive(env);
+  const row = rowsToObjs(await sql(env,
+    `SELECT rc.*, rt.status AS task_status,
+            (rc.expires_at <= datetime('now')) AS expired
+       FROM regen_codes rc JOIN regen_tasks rt ON rt.id=rc.task_id
+      WHERE rc.admin_id=? AND rc.book_id=? AND rc.qq=?
+      ORDER BY rc.created_at DESC LIMIT 1`, [adminId, bookId, qq]))[0];
+  if (!row) return { ok: false, code: "BAD_CODE", error: "领取码不对或已失效" };
+  if (row.task_status !== "done") return { ok: false, code: "NOT_DONE", error: "成品还在重新生成，请稍后再试或留意邮箱" };
+  if (Number(row.expired) === 1) return { ok: false, code: "EXPIRED", error: "领取码已过期，请回到领取页重新获取" };
+  if (Number(row.attempts) >= 5) return { ok: false, code: "LOCKED", error: "试错次数过多，请重新获取领取码" };
+  const ok = (await otpHash(String(code || ""), row.salt)) === row.code_hash;
+  if (!ok) {
+    await sql(env, "UPDATE regen_codes SET attempts=attempts+1 WHERE task_id=?", [row.task_id]);
+    return { ok: false, code: "BAD_CODE", error: "领取码不对", left: 4 - Number(row.attempts) };
+  }
+  if (!row.used_at) await sql(env, "UPDATE regen_codes SET used_at=datetime('now') WHERE task_id=?", [row.task_id]);
+  const scope = `${adminId}:${bookId}:${qq}:${row.task_id}`;
+  const grant = await makeToken(env, "regen", scope, 1800);
+  return { ok: true, regen_grant: grant, task_id: row.task_id, expires_in: 1800 };
+}
+
+
+async function dispatchB2Archive(env, inputs) {
+  const wf = env.B2_ARCHIVE_WF || "b2_archive.yml";
+  try {
+    const r = await fetch(
+      `https://api.github.com/repos/${env.GH_REPO}/actions/workflows/${wf}/dispatches`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${env.GH_PAT}`, Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "wm-poc-worker",
+          "Content-Type": "application/json" },
+        body: JSON.stringify({ ref: env.GH_REF || "main", inputs: inputs || {} }),
+      });
+    if (r.status !== 204) return { ok: false, status: r.status, body: (await r.text()).slice(0, 200) };
+    return { ok: true, status: 204 };
+  } catch (e) {
+    return { ok: false, status: 0, body: String((e && e.message) || e).slice(0, 200) };
+  }
+}
+async function r2Traffic7d(env) {
+  const acc = String(env.CF_ACCOUNT_ID || "");
+  const tok = String(env.CF_API_TOKEN || env.CF_ANALYTICS_TOKEN || "");
+  if (!acc || !tok) return { ok: false, error: "未配置 CF Analytics 凭据" };
+  const now = Date.now();
+  const start = new Date(now - 7 * 86400 * 1000).toISOString().slice(0, 19) + "Z";
+  const end = new Date(now).toISOString().slice(0, 19) + "Z";
+  const q = `query($acc:String!,$s:Time!,$e:Time!){viewer{accounts(filter:{accountTag:$acc}){
+    r2StorageAdaptiveGroups(limit:10,filter:{datetime_geq:$s,datetime_leq:$e}){max{payloadSize metadataSize objectCount} dimensions{bucketName}}
+    r2BandwidthUsageAdaptiveGroups(limit:100,filter:{datetime_geq:$s,datetime_leq:$e}){sum{bytesUpload bytesDownload}}
+    r2OperationsAdaptiveGroups(limit:100,filter:{datetime_geq:$s,datetime_leq:$e}){sum{requests} dimensions{actionType}}
+  }}}`;
+  const ctrl = new AbortController();
+  const tm = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 6000);
+  try {
+    const r = await fetch("https://api.cloudflare.com/client/v4/graphql", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json", "User-Agent": "curl/8.5.0" },
+      body: JSON.stringify({ query: q, variables: { acc, s: start, e: end } }),
+      signal: ctrl.signal,
+    });
+    clearTimeout(tm);
+    const d = await r.json().catch(() => null);
+    if (!d || !d.data) return { ok: false, error: "GraphQL 暂不可用" };
+    const a0 = (((d.data.viewer || {}).accounts || [])[0]) || {};
+    const bw = a0.r2BandwidthUsageAdaptiveGroups || [];
+    let bytesDownload = 0, bytesUpload = 0;
+    for (const x of bw) { bytesDownload += Number((x.sum || {}).bytesDownload || 0); bytesUpload += Number((x.sum || {}).bytesUpload || 0); }
+    const ops = a0.r2OperationsAdaptiveGroups || [];
+    let requests = 0; const byAction = {};
+    for (const x of ops) {
+      const n = Number((x.sum || {}).requests || 0); requests += n;
+      const k = String(((x.dimensions || {}).actionType) || "other");
+      byAction[k] = (byAction[k] || 0) + n;
+    }
+    const st = (a0.r2StorageAdaptiveGroups || [])[0] || {};
+    const mx = st.max || {};
+    return { ok: true, days: 7, bytesDownload, bytesUpload, requests, byAction,
+             storage: { bytes: Number(mx.payloadSize || 0) + Number(mx.metadataSize || 0), objects: Number(mx.objectCount || 0) },
+             note: "不含 <100 KiB 的小传输；有 1–2 小时延迟" };
+  } catch (e) {
+    clearTimeout(tm);
+    return { ok: false, error: String((e && e.message) || e).slice(0, 120) };
+  }
+}
+
+function thumbUrlOf(u) {
+  const s0 = String(u || "");
+  if (!s0) return "";
+  const m = s0.match(/^(.*\/c\/)((?:book-[0-9]{1,12}|p-[a-f0-9]{8,40}))(\?.*)?$/);
+  if (!m) return s0;
+  return m[1] + "t-" + m[2] + (m[3] || "");
+}
+function coverNameOf(u) {
+  const m = String(u || "").match(/\/c\/(?:t-)?(book-[0-9]{1,12}|p-[a-f0-9]{8,40})(?:\?.*)?$/);
+  return m ? m[1] : "";
+}
+function versionShowName(v) {
+  const raw = String((v && (v.label || v.filename)) || "").trim();
+  return raw.replace(/\.epub$/i, "") || ("版本 " + ((v && v.version_no) || ""));
+}
+
+/* ---------- 备份：把全部表 + 建表语句写成 R2 上的加密快照（保留最近 14 份） ----------
+ * 2026-12-29：备份含 QQ 等个人信息，R2 上不再落明文 JSON。
+ * 文件格式：'WMBK1' + 12 字节 IV + AES-256-GCM 密文（密文末尾 16 字节 GCM tag）。
+ * 密钥来自 Worker Secret `BACKUP_ENC_KEY`（64 位 hex 或 base64 32 字节）；
+ * 未配置密钥时**拒绝生成备份**，宁可失败也不写明文。本地解密见 poc/backup_decrypt.mjs。 */
+const BACKUP_KEEP = 14;
+const BACKUP_MAGIC = [0x57, 0x4d, 0x42, 0x4b, 0x31];   // WMBK1
+const BACKUP_KEY_RE = /^backups\/db-[0-9]{14}\.json(?:\.enc)?$/;
+function backupEncKey(env) {
+  const raw = String((env && env.BACKUP_ENC_KEY) || "").trim();
+  if (!raw) return null;
+  if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) out[i] = parseInt(raw.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+  try {
+    const bin = atob(raw);
+    if (bin.length === 32) {
+      const out = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+  } catch (_) { /* fallthrough */ }
+  return null;
+}
+async function encryptBackup(env, plainText) {
+  const keyBytes = backupEncKey(env);
+  if (!keyBytes) throw new Error("未配置备份加密密钥 BACKUP_ENC_KEY，拒绝生成明文备份");
+  const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new TextEncoder().encode(String(plainText));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, data));
+  const out = new Uint8Array(BACKUP_MAGIC.length + 12 + ct.length);
+  out.set(BACKUP_MAGIC, 0);
+  out.set(iv, BACKUP_MAGIC.length);
+  out.set(ct, BACKUP_MAGIC.length + 12);
+  return out;
+}
+async function runBackup(env, trigger) {
+  const ts = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+  const key = `backups/db-${ts}.json.enc`;
+  const tRes = rowsToObjs(await sql(env,
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"));
+  const tables = {};
+  let rowsN = 0;
+  for (const r of tRes) {
+    const nm = String(r.name || "");
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)) continue;
+    const rows = rowsToObjs(await sql(env, `SELECT * FROM "${nm}" LIMIT 50000`));
+    tables[nm] = rows;
+    rowsN += rows.length;
+  }
+  const schema = rowsToObjs(await sql(env,
+    "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table','index') AND name NOT LIKE 'sqlite_%' ORDER BY type DESC, name"));
+  const payload = { version: 1, created_at: new Date().toISOString(), trigger: String(trigger || "manual"),
+                    counts: Object.fromEntries(Object.keys(tables).map((k) => [k, tables[k].length])),
+                    schema, tables };
+  const body = JSON.stringify(payload);
+  if (body.length > 24 * 1024 * 1024) throw new Error("数据库快照超过 24MB，暂不支持在线备份");
+  const box = await encryptBackup(env, body);
+  await env.BUCKET.put(key, box, { httpMetadata: { contentType: "application/octet-stream" } });
+  try {
+    const ls = await env.BUCKET.list({ prefix: "backups/", limit: 1000 });
+    const objs = (ls.objects || []).map((o) => o.key)
+      .filter((k) => BACKUP_KEY_RE.test(k)).sort().reverse();
+    for (const k of objs.slice(BACKUP_KEEP)) { try { await env.BUCKET.delete(k); } catch (_) { /* 忽略 */ } }
+  } catch (_) { /* 清理旧备份失败不影响本次 */ }
+  const at = new Date().toISOString().slice(0, 19).replace("T", " ");
+  const meta = { at, key, bytes: box.byteLength, raw_bytes: body.length, encrypted: true,
+                 tables: Object.keys(tables).length, rows: rowsN, trigger: String(trigger || "manual") };
+  await sqlMany(env, [
+    ["last_backup_at", at], ["last_backup_key", key], ["last_backup_bytes", String(box.byteLength)],
+    ["last_backup_tables", String(meta.tables)], ["last_backup_rows", String(rowsN)],
+    ["last_backup_trigger", meta.trigger],
+  ].map(([k, v]) => ({
+    q: `INSERT INTO app_config(k,v,updated_at) VALUES(?,?,datetime('now'))
+        ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=datetime('now')`,
+    args: [k, v],
+  })));
+  return meta;
+}
+async function backupList(env) {
+  const ls = await env.BUCKET.list({ prefix: "backups/", limit: 100 });
+  const files = (ls.objects || []).filter((o) => BACKUP_KEY_RE.test(o.key))
+    .sort((a, b) => (a.key < b.key ? 1 : -1)).slice(0, BACKUP_KEEP)
+    .map((o) => ({ key: o.key, size: Number(o.size || 0), enc: /\.enc$/.test(o.key),
+      uploaded: o.uploaded ? new Date(o.uploaded).toISOString() : "" }));
+  const rs = rowsToObjs(await sql(env, "SELECT k, v FROM app_config WHERE k LIKE 'last_backup_%'"));
+  const meta = {};
+  rs.forEach((r) => { meta[String(r.k).replace("last_backup_", "")] = String(r.v || ""); });
+  return { meta, files };
+}
+
+/* ---------- 封面体检：缺封面 / 对象丢失 → 自动从母本重新提取并回写 ---------- */
+async function catalogCoverHealth(env, adminId) {
+  const items = rowsToObjs(await sql(env,
+    "SELECT id, book_id, title, cover_url FROM catalog_items WHERE admin_id=? ORDER BY sort, id", [adminId]));
+  const out = { total: items.length, healthy: 0, fixed: 0, no_cover: [], broken: [] };
+  for (const it of items) {
+    let u = String(it.cover_url || "");
+    let name = coverNameOf(u);
+    let ok = false;
+    if (name) { try { ok = !!(await env.BUCKET.head("covers/" + name)); } catch (_) { ok = false; } }
+    if (!ok && it.book_id) {
+      try {
+        const nu = await ensureBookCover(env, adminId, Number(it.book_id));
+        if (nu) {
+          u = nu; name = coverNameOf(u); ok = true;
+          await sql(env, "UPDATE catalog_items SET cover_url=?, updated_at=datetime('now') WHERE id=? AND admin_id=?",
+            [u, it.id, adminId]);
+          out.fixed++;
+        }
+      } catch (_) { /* 提取失败归入 missing */ }
+    }
+    if (ok) out.healthy++;
+    else if (!u) out.no_cover.push({ id: Number(it.id), title: String(it.title || "") });
+    else out.broken.push({ id: Number(it.id), title: String(it.title || "") });
+  }
+  out.at = new Date().toISOString().slice(0, 19).replace("T", " ");
+  return out;
+}
+
 /* ---------- 2026-12-19：从母本 epub 提取封面 ---------- */
 function _u16(b, i) { return b[i] | (b[i + 1] << 8); }
 function _u32(b, i) { return (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0; }
@@ -1455,6 +2229,7 @@ function catOut(r) {
     promo_price: r.promo_price == null || r.promo_price === "" ? null : Number(r.promo_price),
     in_bundle: Number(r.in_bundle) === 1, bundle_id: r.bundle_id == null ? null : Number(r.bundle_id),
     note: String(r.note || ""), cover_url: String(r.cover_url || ""),
+    cover_thumb: thumbUrlOf(String(r.cover_url || "")),
     previews: pv.map(String).filter(Boolean).slice(0, 20),
     active: Number(r.active) === 1, sort: Number(r.sort || 0),
   };
@@ -1591,7 +2366,7 @@ const CAT_PAGE_TPL = [
 '  }',
 '  var hasPv = !!(it.previews && it.previews.length);',
 '  var pvAttr = hasPv ? (" data-pv=\\"" + it.id + "\\" title=\\"点击封面看预览图\\"") : "";',
-'  var cover = it.cover_url ? ("<img class=\\"cover" + (hasPv ? " pv" : "") + "\\" src=\\"" + esc(it.cover_url) + "\\"" + pvAttr + " alt=\\"\\" loading=\\"lazy\\">") : ("<div class=\\"cover none" + (hasPv ? " pv" : "") + "\\"" + pvAttr + ">暂无封面</div>");',
+'  var cover = it.cover_url ? ("<img class=\\"cover" + (hasPv ? " pv" : "") + "\\" src=\\"" + esc(it.cover_thumb || it.cover_url) + "\\"" + pvAttr + " alt=\\"\\" loading=\\"lazy\\">") : ("<div class=\\"cover none" + (hasPv ? " pv" : "") + "\\"" + pvAttr + ">暂无封面</div>");',
 '  return "<div class=\\"card\\">" +',
 '    "<input type=\\"checkbox\\" class=\\"ck\\" data-id=\\"" + it.id + "\\"" + (SEL[it.id]?" checked":"") + " style=\\"margin-top:16px\\">" +',
 '    cover +',
@@ -1694,7 +2469,7 @@ const CAT_PAGE_TPL = [
 '$("chips").addEventListener("click", function(e){ var b=e.target.closest?e.target.closest("button"):null; if(!b) return; FILTER=b.getAttribute("data-f"); Array.prototype.forEach.call(this.querySelectorAll("button"), function(x){ x.classList.toggle("on", x===b); }); render(); });',
 '$("main").addEventListener("change", function(e){ var t=e.target; if(t && t.classList && t.classList.contains("ck")){ var id=t.getAttribute("data-id"); if(t.checked) SEL[id]=1; else delete SEL[id]; renderCalc(); } });',
 '$("main").addEventListener("click", function(e){ var t=e.target; var h=(t && t.closest) ? t.closest("[data-pv]") : t; if(h && h.getAttribute && h.getAttribute("data-pv")){ var it=(D.items||[]).filter(function(x){ return String(x.id)===h.getAttribute("data-pv"); })[0]; if(it && it.previews && it.previews.length) openPv(it.previews, 0); } });',
-'$("main").addEventListener("error", function(e){ var t=e.target; if(t && t.classList && t.classList.contains("cover")){ t.outerHTML = "<div class=\\"cover none\\">暂无封面</div>"; } }, true);',
+'$("main").addEventListener("error", function(e){ var t=e.target; if(t && t.classList && t.classList.contains("cover")){ var pv=t.getAttribute("data-pv"); var dv=document.createElement("div"); dv.className="cover none" + (t.classList.contains("pv") ? " pv" : ""); if(pv){ dv.setAttribute("data-pv", pv); dv.setAttribute("title", "点击封面看预览图"); } dv.textContent="暂无封面"; if(t.parentNode) t.parentNode.replaceChild(dv, t); } }, true);',
 'var QT=null; $("q").addEventListener("input", function(){ var v=this.value; clearTimeout(QT); QT=setTimeout(function(){ Q=v; render(); }, 120); });',
 '$("copyBtn").addEventListener("click", function(){ if(calc().n===0){ toast("还没有勾选书籍"); return; } var txt=textList(); if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(txt).then(function(){ toast("已复制选书清单"); }, function(){ fallbackCopy(txt); }); } else fallbackCopy(txt); });',
 '$("pvX").addEventListener("click", closePv);',
@@ -2022,17 +2797,58 @@ const ADMIN_HTML = `<!doctype html>
   .cr-top b{font-variant-numeric:tabular-nums;font-size:14px}
   .cr-bot{display:flex;align-items:center;gap:6px;margin-top:7px;flex-wrap:wrap}
   .use{font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums;margin-left:auto}
+  /* 2026-12-26：多版本剩余次数明细（总次数右侧 ▾ / ▴） */
+  .vdet{position:relative;margin-left:auto;z-index:20}
+  .vdet>summary{list-style:none;display:inline-flex;align-items:center;gap:2px;cursor:pointer;white-space:nowrap}
+  .vdet>summary::-webkit-details-marker{display:none}
+  .vdet>summary .use{margin-left:0}
+  .vdet .ar{font-size:10px;color:var(--sub);display:inline-block;transition:transform .15s;line-height:1}
+  .vdet[open] .ar{transform:rotate(180deg)}
+  .vdet .vbody{position:absolute;right:0;top:calc(100% + 5px);z-index:60;background:#fff;border:1px solid var(--line);
+    border-radius:9px;box-shadow:0 10px 26px rgba(0,0,0,.16);padding:7px 10px;font-size:12px;line-height:1.7;
+    white-space:nowrap;color:var(--ink);min-width:160px}
+  .vdet .vbody .vrow{display:flex;justify-content:space-between;gap:14px;align-items:baseline}
+  .vdet .vbody .vrow b{font-variant-numeric:tabular-nums}
   .mgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
   .mcell{background:#fafafb;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
   .mnum{font-size:21px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-.3px}
-  .bk-h{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+  .bk-h{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
   .bk-h b{font-size:15px}
   .verlist{margin-top:9px;border-top:1px solid var(--line)}
-  .ver{display:flex;justify-content:space-between;gap:10px;padding:6px 0;font-size:13px;
-       border-bottom:1px solid var(--line)}
-  .ver:last-child{border-bottom:0}
-  .oldtog{margin-top:7px;padding:2px 0;color:var(--sub)}
-  .oldvers{margin-top:3px;border-top:1px dashed var(--line)}
+  .ver{display:flex;align-items:center;justify-content:space-between;gap:6px 8px;padding:6px 0;font-size:13px;
+       border-bottom:1px solid var(--line);min-width:0}
+  .ver-main{display:flex;align-items:center;gap:5px;min-width:0;flex:1 1 auto}
+  .ver-nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .ver-ops{display:flex;align-items:center;gap:3px;flex:0 0 auto;white-space:nowrap}
+  .ver-size{font-size:11px;white-space:nowrap}
+  .ver.vcust{flex-direction:column;align-items:stretch;gap:3px}
+  .ver.vcust .ver-main{width:100%}
+  .vtag{display:inline-block;font-size:12px;font-weight:600;padding:1px 7px;border-radius:6px;
+        background:#eef3ff;color:var(--brand);flex:0 0 auto}
+  .ver.vcust.old .vtag{background:#f2f0ea;color:#888}
+  .ver-sub{display:flex;align-items:flex-start;gap:6px;min-width:0;padding-left:1px}
+  .ver-subtx{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
+  .vmore{flex:0 0 auto;position:relative}
+  .vmore>summary{list-style:none;cursor:pointer;font-size:11px;color:var(--brand);white-space:nowrap}
+  .vmore>summary::-webkit-details-marker{display:none}
+  .vfull{white-space:pre-wrap;word-break:break-word;font-size:11px;color:var(--sub);line-height:1.6;
+         background:#fafafb;border:1px solid var(--line);border-radius:7px;padding:5px 7px;margin-top:3px}
+  .accbox{border-top:1px solid var(--line)}
+  .verlist>.accbox:first-child{border-top:0}
+  .acc{display:flex;align-items:center;gap:6px;width:100%;border:0;background:none;margin:0;
+       padding:9px 2px;font:inherit;font-size:13px;color:var(--ink);cursor:pointer;text-align:left;min-height:38px}
+  .acc-t{font-weight:600;flex:0 0 auto;white-space:nowrap}
+  .acc-s{font-size:11px;color:var(--sub);flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .acc-ar{flex:0 0 auto;font-size:11px;color:var(--sub);display:inline-block;transition:transform .15s;line-height:1}
+  .acc.open .acc-ar{transform:rotate(180deg)}
+  .oldvers{margin-top:1px;border-top:1px dashed var(--line)}
+  .cust-list.all{max-height:340px;overflow-y:auto;-webkit-overflow-scrolling:touch}
+  .cust-list:not(.all) .vcust:nth-child(n+4){display:none}
+  .cust-more{margin:5px 0 2px;font-size:12px}
+  .bk-act{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;margin-top:10px;min-width:0}
+  .bk-act .btn,.bk-act .dots,.bk-act .bk-more>summary{white-space:nowrap;flex:0 0 auto}
+  .bk-act .bk-more>summary{font-size:12px;padding:5px 9px;border:1px solid var(--line);border-radius:8px;background:#fff}
+  .bk-act .bk-del{margin-left:auto;flex:0 0 auto;font-size:12px;padding:4px 2px}
   .lnk{border:0;background:none;color:var(--brand);font-size:12px;padding:0 4px;cursor:pointer}
   .flab{display:block;font-size:12px;color:var(--sub);margin:10px 0 5px}
   .lkrow{display:flex;align-items:center;gap:8px;padding:8px 2px;border-top:1px solid var(--line)}
@@ -2047,6 +2863,79 @@ const ADMIN_HTML = `<!doctype html>
   .grow:first-child{border-top:0}
   .grow .gname{flex:1;min-width:0;cursor:pointer;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .grow.on .gname{font-weight:700;color:var(--brand)}
+  /* 2026-12-26：书单管理——列表快控卡片 + 弹窗分段/全屏 */
+  .cat-tools{display:flex;align-items:center;gap:6px;margin-bottom:8px;min-width:0}
+  .cat-tools .steps{margin-bottom:0;flex:1 1 auto;min-width:0;padding:0}
+  .cat-tools .steps button{padding:6px 8px;font-size:12px}
+  .cat-tools .dots>summary{font-size:12px;padding:5px 9px;border:1px solid var(--line);border-radius:8px;background:#fff;white-space:nowrap}
+  .cat-tools .dots{margin-left:auto}
+  .cat-card{padding:9px 2px;border-top:1px solid var(--line);cursor:pointer}
+  .cat-card:first-child{border-top:0}
+  .cat-main{display:flex;gap:8px;align-items:flex-start;min-width:0}
+  .cat-main>input[type="checkbox"]{margin:16px 0 0;flex:0 0 16px;width:16px;height:16px}
+  .cat-cover{width:38px;height:50px;border-radius:4px;object-fit:cover;background:#eee;flex:0 0 auto;display:block}
+  .cat-cov-none{width:38px;height:50px;border-radius:4px;background:#f2f0ea;color:#aaa;font-size:9px;display:flex;align-items:center;justify-content:center;flex:0 0 auto}
+  .cat-info{flex:1 1 auto;min-width:0}
+  .cat-t-row{display:flex;align-items:center;gap:6px;min-width:0}
+  .cat-title{flex:1 1 auto;min-width:0;font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cat-tog{flex:0 0 auto;border:1px solid var(--line);background:#fff;border-radius:99px;font-size:11px;
+    padding:2px 8px;cursor:pointer;white-space:nowrap;color:var(--sub)}
+  .cat-tog.on{background:#e6f7ee;color:var(--ok);border-color:#bfe6cf}
+  .cat-tog.off{background:#f6f3ec;color:#8a7d63}
+  .cat-s-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:4px}
+  .cat-pay{border:1px solid var(--line);cursor:pointer;font:inherit;font-size:11px;padding:1px 7px;border-radius:99px;background:#fff;color:var(--sub)}
+  .cat-pay.free{background:#e6f7ee;color:var(--ok);border-color:#bfe6cf}
+  .cat-pay.paid{background:#fff3e8;color:#b9661b;border-color:#f2d4b5}
+  .cat-price{border:1px dashed var(--line);background:#fff;border-radius:99px;font-size:11px;padding:1px 7px;cursor:pointer;color:#b9661b;font-weight:600}
+  .cat-meta,.cat-note{font-size:11px;color:var(--sub);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cat-note{color:#8a6d3b}
+  .cat-act{display:flex;align-items:center;gap:6px;margin:6px 0 0 62px}
+  .cat-act .dots{margin-left:auto}
+  .cat-edit-wrap{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.45);z-index:60;display:flex;align-items:center;justify-content:center;padding:10px}
+  .cat-edit-box{max-width:480px;width:100%;max-height:92vh;display:flex;flex-direction:column;margin:0;padding:0;overflow:hidden}
+  .cat-edit-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line)}
+  .cat-edit-tabs{margin:0;padding:6px 10px;border-bottom:1px solid var(--line);flex:0 0 auto}
+  .cat-edit-tabs button{flex:1 1 0;padding:6px 4px;font-size:12px}
+  .cat-edit-body{overflow:auto;padding:8px 14px;flex:1 1 auto;-webkit-overflow-scrolling:touch}
+  .cat-edit-foot{border-top:1px solid var(--line);padding:10px 14px;flex:0 0 auto;background:#fff}
+  .pv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:4px}
+  .pv-cell{position:relative;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#f2f0ea;aspect-ratio:3/4}
+  .pv-cell img{width:100%;height:100%;object-fit:cover;display:block;cursor:zoom-in}
+  .pv-del{position:absolute;right:6px;bottom:6px;border:0;background:rgba(190,40,40,.92);color:#fff;font-size:11px;
+    border-radius:6px;padding:4px 8px;cursor:pointer}
+  .pv-wait{position:absolute;left:0;right:0;bottom:0;background:rgba(0,0,0,.55);color:#fff;font-size:11px;text-align:center;padding:3px 0}
+  @media(max-width:560px){
+    .cat-edit-wrap{padding:0}
+    .cat-edit-box{max-width:none;width:100%;height:100%;max-height:none;border-radius:0}
+  }
+  /* 2026-12-26：联系人页按功能拆子标签 + 分组卡片两行式（手机 375px 不挤） */
+  .gcard{padding:10px 2px;border-top:1px solid var(--line)}
+  .gcard:first-child{border-top:0}
+  .gcard-t{display:flex;align-items:flex-start;gap:8px}
+  .gcard .gname{flex:1;min-width:0;font-size:14px;font-weight:600;line-height:1.45;
+                white-space:normal;overflow-wrap:anywhere}
+  .gcard-note{margin-top:2px;overflow-wrap:anywhere}
+  .gcard-o{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:7px}
+  .gcard-o .mini{flex:none}
+  .gcard-o .dots{margin-left:auto}
+  .addcard{background:#fafafc;border:1px solid var(--line);border-radius:11px;padding:10px}
+  /* 按人发书·发网盘：同一本书一行，行内再分普通版 / 定制版 */
+  .pndlegend{font-size:12px;line-height:1.7;color:var(--sub);background:#f7f9ff;
+             border:1px solid #dfe7ff;border-radius:10px;padding:8px 10px;margin-bottom:8px}
+  .pndlegend b{color:var(--ink)}
+  .pndall{display:flex;margin:4px 0 8px;font-weight:600}
+  .pndbk{border:1px solid var(--line);border-radius:11px;padding:8px 10px;margin:0 0 8px}
+  .pndbk-h{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .pndbk-h b{font-size:14px;overflow-wrap:anywhere}
+  .pndopts{margin-top:6px;border-top:1px dashed var(--line);padding-top:4px}
+  .pndopt{display:flex;align-items:center;gap:6px;padding:4px 0;font-size:13px;min-width:0}
+  .pndopt input[type="checkbox"]{width:15px;height:15px;flex:0 0 15px;margin:0;padding:0}
+  .pndcl{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto;flex-wrap:nowrap}
+  .pndcl .tag{flex:0 0 auto}
+  .pndlb{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto}
+  .pndmore{font-size:12px;color:var(--sub);flex:1 1 100%;padding-left:21px}
+  .pndmore summary{cursor:pointer}
+  .pndfull{white-space:pre-wrap;word-break:break-word;color:var(--ink);line-height:1.6;margin-top:3px}
   .tag.mode{background:#eef3ff;color:var(--brand)}
   .rcrow{display:flex;align-items:center;gap:8px;padding:7px 2px;
          border-top:1px solid var(--line);font-size:13px}
@@ -2200,6 +3089,7 @@ const ADMIN_HTML = `<!doctype html>
         <a data-tab="codes">发码中心</a>
         <a data-tab="share">分享链接管理</a>
         <a data-tab="books">书籍管理</a>
+        <a data-tab="archive">归档与重打</a>
         <a data-tab="catalog">书单管理</a>
         <a data-tab="contacts">联系人</a>
         <a data-tab="mail">邮件管理</a>
@@ -2252,6 +3142,15 @@ const ADMIN_HTML = `<!doctype html>
         <button class="btn fix" id="doNewBook">创建</button>
       </div>
       <div class="sub" style="margin-top:6px">创建后上传母本；同一本书可上传多个版本。</div>
+    </div>
+    <div class="card" id="bookArchiveTop">
+      <h2>冷归档策略</h2>
+      <div class="row" style="flex-wrap:wrap;gap:8px">
+        <label class="sub"><input type="checkbox" id="bkArcOn"> 开启自动归档（全局）</label>
+        <label class="sub">默认 N 天 <input id="bkArcDays" type="number" min="1" max="365" style="width:76px"></label>
+        <button class="btn sm" id="bkArcSave">保存</button>
+      </div>
+      <div class="sub" style="margin-top:4px">每本书可在下方卡片单独设为「跟随全局 / 单独关闭归档 / 自定义天数」；手动「立即归档」不受 N 天限制。</div>
     </div>
     <div id="bookList"><div class="empty">加载中…</div></div>
     <input type="file" id="filePick" accept=".epub,application/epub+zip" class="hide">
@@ -2379,87 +3278,140 @@ const ADMIN_HTML = `<!doctype html>
     </div>
   </div>
 
-  <!-- 联系人：分组 + 黑名单 -->
+  <!-- 联系人：顶部四个子标签（分组 / 批量加人 / 导出 / 黑名单）——一屏只干一件事 -->
   <div id="tab-contacts" class="hide">
-    <div class="card">
-      <h2>分组</h2>
-      <div class="sub">一个人可以同时属于多个分组；重复导入只会"加进来"，不会把人从别的组挪走。</div>
-      <div class="row" style="margin-top:10px">
-        <input id="grpName" placeholder="新分组名，如：第一批 / 老读者">
-        <button class="btn fix" id="doGrpAdd">新建</button>
-      </div>
-      <div id="grpList" style="margin-top:10px"></div>
+    <div class="steps" id="ctTabs" role="tablist" aria-label="联系人功能">
+      <button type="button" role="tab" data-ct="groups" class="on">分组（<span id="ctGroupN">0</span>）</button>
+      <button type="button" role="tab" data-ct="batch">批量加人</button>
+      <button type="button" role="tab" data-ct="export">导出</button>
+      <button type="button" role="tab" data-ct="block">黑名单（<span id="ctBlockN">0</span>）</button>
     </div>
 
-    <div class="card">
-      <h2>按人加多组 <span class="sub">新成员买多本：一次加多个组</span></h2>
-      <div class="sub">单个 QQ 勾多个组一次加入；也可粘贴「QQ 书1、书2」按书名自动匹配分组批量加。</div>
-      <div class="row" style="margin-top:8px">
-        <input id="bgQQ" inputmode="numeric" placeholder="QQ 号（5~12 位）" style="flex:1">
-        <button class="btn sm" id="bgPick">查看 TA 的分组</button>
+    <!-- 1) 分组（列表 + 组成员独立视图） -->
+    <div id="ctPaneGroups">
+      <div id="ctGroupsView">
+        <div class="card">
+          <div class="row">
+            <input id="grpName" placeholder="新分组名，如：第一批 / 老读者">
+            <button class="btn fix" id="doGrpAdd">新建</button>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <input id="grpSearch" placeholder="搜索分组名">
+          </div>
+          <div class="sub" style="margin-top:6px">一个人可以同时属于多个分组；重复导入只会加进来，不会把人从别的组挪走。</div>
+        </div>
+        <div id="grpList"><div class="empty">加载中…</div></div>
       </div>
-      <div class="gchips" id="bgChips" style="margin-top:8px"></div>
-      <div class="row" style="margin-top:8px">
-        <button class="btn sm" id="bgAdd">加入勾选的分组</button>
-        <span class="sub" id="bgOut"></span>
+
+      <div id="ctMembersView" class="hide">
+        <div class="card">
+          <div class="row" style="justify-content:space-between;gap:8px">
+            <button class="btn sm ghost fix" id="grpBack">← 分组</button>
+            <div class="sub" id="grpNow" style="flex:1;text-align:right;min-width:0"></div>
+          </div>
+          <div class="addcard" style="margin-top:10px">
+            <div class="row">
+              <input id="memQQ" placeholder="粘贴 QQ（逗号/换行分隔）">
+              <button class="btn fix" id="doMemAdd">加入</button>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button class="btn sm ghost" id="doMemRemove" disabled>从本组移除输入框里的 QQ</button>
+            </div>
+            <div class="sub" style="margin-top:6px">仅作用于当前分组：不拉黑、不影响其它组、不删领取码；输入框为空时不可用。</div>
+            <details class="fold" style="margin-top:8px">
+              <summary>更多添加方式：CSV 导入 / 把分享过的人加进来</summary>
+              <div class="sub" style="margin-top:6px">CSV 导入：Excel「另存为 → CSV」后选文件（一列 QQ，可带表头）</div>
+              <input type="file" id="memFile" accept=".csv,.txt,text/csv,text/plain" style="margin-top:6px">
+              <div class="row" style="margin-top:8px">
+                <button class="btn sm ghost" id="doMemFromCodes">把分享过的人加进来</button>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div class="card">
+          <div class="row">
+            <input id="memSearch" placeholder="搜索 QQ / 备注">
+            <button class="btn sm ghost fix" id="doMemSel">多选</button>
+          </div>
+          <div class="batchbar hide" id="memBatchBar" style="margin-top:8px">
+            <label class="chk"><input type="checkbox" id="memAll"> <span id="memAllTxt">全选</span></label>
+            <span class="sub" id="memSelN"></span>
+            <button class="btn sm ghost" id="doMemBatchRemove">移出所选</button>
+            <button class="btn sm ghost" id="doMemBatchBan">拉黑所选</button>
+          </div>
+          <div id="memList" style="margin-top:8px"></div>
+        </div>
       </div>
-      <div class="sub" style="margin-top:12px">批量粘贴：每行一个「QQ 书单」，书单用顿号/逗号分隔，会自动找同名（或包含书名）的分组：</div>
-      <textarea id="bgText" rows="3" placeholder="123456789 柔风、刺棠、诛砂&#10;987654321 我家少年郎" style="width:100%;margin-top:6px"></textarea>
-      <div class="row" style="margin-top:6px">
-        <button class="btn sm" id="bgBatch">按书单加组</button>
-      </div>
-      <div class="sub" id="bgBatchOut" style="margin-top:6px"></div>
     </div>
 
-    <div class="card">
-      <h2>导出联系人</h2>
-      <div class="sub">按分组导出 QQ、备注与所属分组；可<b>多选分组合并导出</b>，同一个人出现在多个组也只算一行。
-        一个分组都不选 = 导出全部分组（去重）。</div>
-      <div class="gchips" id="expGroupChips" style="margin-top:10px"></div>
-      <div class="row" style="margin-top:10px">
-        <button class="btn fix" id="doExportContacts">导出 CSV</button>
-        <button class="btn sm ghost" id="expGroupClear">清空选择</button>
+    <!-- 2) 批量加人 -->
+    <div id="ctPaneBatch" class="hide">
+      <div class="card">
+        <h2>单个 QQ 加组</h2>
+        <div class="row">
+          <input id="bgQQ" inputmode="numeric" placeholder="QQ 号（5~12 位）" style="flex:1">
+          <button class="btn sm fix" id="bgPick">查看 TA 的分组</button>
+        </div>
+        <div class="sub" style="margin-top:8px">勾选要加入的分组（点「查看 TA 的分组」可预勾 TA 已有组并标「已在」）：</div>
+        <div class="gchips" id="bgChips" style="margin-top:4px"></div>
+        <div class="row" style="margin-top:8px">
+          <button class="btn sm" id="bgAdd">加入勾选的分组</button>
+        </div>
+        <div class="sub" id="bgOut" style="margin-top:6px"></div>
+      </div>
+      <div class="card">
+        <h2>批量粘贴 <span class="sub">每行一个 QQ + 书单</span></h2>
+        <div class="sub">书单用顿号/逗号分隔，自动找同名（或包含书名）的分组。</div>
+        <textarea id="bgText" rows="3" placeholder="123456789 柔风、刺棠、诛砂&#10;987654321 我家少年郎" style="width:100%;margin-top:6px"></textarea>
+        <div class="row" style="margin-top:6px">
+          <button class="btn sm" id="bgBatch">按书单加组</button>
+        </div>
+        <div class="sub" id="bgBatchOut" style="margin-top:6px"></div>
       </div>
     </div>
 
-    <div class="card">
-      <h2>组成员 <span class="sub" id="grpNow"></span></h2>
-      <div class="row">
-        <input id="memQQ" placeholder="粘贴 QQ 号（逗号/换行分隔）">
-        <button class="btn fix" id="doMemAdd">加入</button>
+    <!-- 3) 导出 -->
+    <div id="ctPaneExport" class="hide">
+      <div class="card">
+        <h2>导出联系人 <span class="sub">按分组导出 QQ、备注与所属分组</span></h2>
+        <div class="row" style="margin-top:8px">
+          <input id="expSearch" placeholder="搜索分组">
+          <button class="btn sm ghost fix" id="expGroupAll">全选</button>
+          <button class="btn sm ghost fix" id="expGroupClear">清空</button>
+        </div>
+        <div class="gchips" id="expGroupChips" style="margin-top:8px"></div>
+        <div class="sub" id="expSelN" style="margin-top:8px"></div>
+        <div class="sub" style="margin-top:6px">导出为矩阵：每行一个 QQ，每列一个分组（在组里打 √）；最后两列统计该 QQ 在<b>所选分组</b>里的组数与组名（一个都不选 = 全部分组）。</div>
+        <button class="btn wide" id="doExportContacts">导出 CSV</button>
       </div>
-      <div class="row" style="margin-top:8px">
-        <button class="btn sm ghost" id="doMemRemove">移出输入框里的人</button>
-        <button class="btn sm ghost" id="doMemFromCodes">把分享过的人都加进来</button>
-        <button class="btn sm ghost" id="doMemSel">多选</button>
-      </div>
-      <div class="row hide" id="memBatchBar" style="margin-top:8px">
-        <label class="chk" style="flex:0 0 auto"><input type="checkbox" id="memAll"> <span id="memAllTxt">全选</span></label>
-        <span class="sub" id="memSelN" style="flex:1"></span>
-        <button class="btn sm ghost" id="doMemBatchRemove">移出所选</button>
-        <button class="btn sm ghost" id="doMemBatchBan">拉黑所选</button>
-      </div>
-      <div class="sub" style="margin-top:8px">
-        从文件导入：Excel 里「另存为 → CSV」后选文件即可（一列 QQ，有表头也没关系）
-      </div>
-      <input type="file" id="memFile" accept=".csv,.txt,text/csv,text/plain" style="margin-top:6px">
-      <div id="memList" style="margin-top:10px"></div>
     </div>
 
-    <div class="card">
-      <h2>黑名单</h2>
-      <div class="sub">被拉黑的人无论有没有领取码、窗口开不开，领取和下载都会被拒。
-        历史领取码保留（方便核对与恢复）。<b>成品不参与溯源</b> —— 溯源只认母本 + 打标密钥，
-        所以他们名下那些永远发不出去的成品可以随时清掉释放空间。</div>
-      <div class="row" style="margin-top:10px">
-        <input id="blQQ" placeholder="QQ 号，多个用逗号/换行">
-        <button class="btn fix" id="doBlAdd">拉黑</button>
+    <!-- 4) 黑名单 -->
+    <div id="ctPaneBlock" class="hide">
+      <div class="card">
+        <h2>拉黑 <span class="sub">被拉黑的人领取/下载全拒，并自动从所有分组移出</span></h2>
+        <div class="row" style="margin-top:8px">
+          <input id="blQQ" placeholder="QQ 号，多个用逗号/换行">
+        </div>
+        <div class="row" style="margin-top:8px">
+          <input id="blReason" placeholder="原因/备注（可选），如：倒卖">
+          <button class="btn fix" id="doBlAdd">拉黑</button>
+        </div>
+        <details class="fold" style="margin-top:10px">
+          <summary>危险操作：清理已拉黑者的成品（释放空间）</summary>
+          <div class="sub" style="margin-top:6px">把黑名单里的人名下成品从 R2 删掉；母本、领取码、黑名单记录不动，溯源照常可用。</div>
+          <div class="row" style="margin-top:8px">
+            <button class="btn sm ghost" id="doBlPurge" style="color:var(--bad)">清理已拉黑者的成品</button>
+          </div>
+        </details>
       </div>
-      <input id="blReason" placeholder="原因（可选），如：倒卖" style="margin-top:8px">
-      <div class="row" style="margin-top:8px">
-        <button class="btn sm ghost" id="doBlPurge">清理已拉黑者的成品（释放空间）</button>
+      <div class="card">
+        <h2>黑名单 <span class="sub">历史领取码保留，方便核对与恢复</span></h2>
+        <div class="row" style="margin-top:8px">
+          <input id="blSearch" placeholder="搜索 QQ / 备注">
+        </div>
+        <div id="blList" style="margin-top:8px"></div>
       </div>
-      <div id="blList" style="margin-top:10px"></div>
     </div>
   </div>
 
@@ -2472,12 +3424,19 @@ const ADMIN_HTML = `<!doctype html>
     </div>
 
     <div id="catPaneItems">
-      <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;gap:6px">
-        <button class="btn sm" id="catFromBooks">从书库添加书籍</button>
-        <div class="row" style="gap:6px">
-          <button class="btn sm ghost" id="catNewItem" style="white-space:nowrap">+ 新建纯条目</button>
-          <button class="btn sm ghost" id="catView" style="white-space:nowrap">查看公开书单</button>
+      <div class="cat-tools">
+        <details class="dots cat-add"><summary>＋ 添加 ▾</summary><div class="dotmenu">
+          <button type="button" id="catFromBooks">从书库添加书籍</button>
+          <button type="button" id="catNewItem">+ 新建纯条目</button>
+        </div></details>
+        <div class="steps cat-filter" id="catFilter">
+          <button type="button" data-cf="all" class="on">全部</button>
+          <button type="button" data-cf="free">免费</button>
+          <button type="button" data-cf="paid">付费</button>
         </div>
+        <details class="dots cat-more"><summary>更多 ▾</summary><div class="dotmenu">
+          <button type="button" id="catCoverHealth">巡检封面</button>
+        </div></details>
       </div>
       <div id="catBar" class="batchbar hide" style="margin-bottom:8px">
         <label class="chk" style="flex:0 0 auto"><input type="checkbox" id="catAll"> 全选</label>
@@ -2485,11 +3444,6 @@ const ADMIN_HTML = `<!doctype html>
         <button class="btn sm ghost" id="catBatchOn" style="white-space:nowrap">批量上架</button>
         <button class="btn sm ghost" id="catBatchOff" style="white-space:nowrap">批量下架</button>
         <button class="btn sm ghost" id="catBatchDel" style="color:var(--bad);white-space:nowrap">批量删除</button>
-      </div>
-      <div class="steps" id="catFilter" style="margin-bottom:8px">
-        <button type="button" data-cf="all" class="on">全部</button>
-        <button type="button" data-cf="free">免费</button>
-        <button type="button" data-cf="paid">付费</button>
       </div>
       <div id="catList"><div class="empty">加载中…</div></div>
     </div>
@@ -2509,7 +3463,10 @@ const ADMIN_HTML = `<!doctype html>
 
     <div id="catPaneLinks" class="hide">
       <div class="card">
-        <h2>书单分享链接</h2>
+        <div class="row" style="justify-content:space-between;align-items:center;gap:8px">
+          <h2 style="margin:0">书单分享链接</h2>
+          <button class="btn sm ghost" id="catView" style="white-space:nowrap;flex:none" title="查看公开书单页">查看公开书单</button>
+        </div>
         <div class="sub">发给读者的动态链接。停用 / 重置 / 删除后，旧链接立即失效（打开显示"书单链接已失效"）。</div>
         <label class="flab">备注（给哪个群 / 哪次活动用）</label>
         <input id="catLinkNote" placeholder="如：12月古言群">
@@ -2522,75 +3479,106 @@ const ADMIN_HTML = `<!doctype html>
     </div>
   </div>
 
-  <!-- 书单条目编辑弹层：基础信息 / 价格与打包 / 图片与备注 / 展示设置；底部保存/取消固定 -->
-  <div id="catEditWrap" class="hide" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.45);z-index:60;display:flex;align-items:center;justify-content:center;padding:10px">
-    <div class="card" style="max-width:480px;width:100%;max-height:92vh;display:flex;flex-direction:column;margin:0;padding:0;overflow:hidden">
-      <div style="padding:10px 14px;border-bottom:1px solid var(--line)"><h2 style="margin:0" id="catEditTitle">编辑书单条目</h2></div>
-      <div style="overflow:auto;padding:8px 14px;flex:1" id="ceBody">
-        <input type="hidden" id="ceId">
-        <div class="sub" style="font-weight:700;margin:6px 0 2px">基础信息</div>
-        <label class="flab">书名</label><input id="ceTitle" placeholder="展示书名">
-        <label class="flab">作者</label><input id="ceAuthor" placeholder="留空显示「待补充」">
-        <div class="row" style="gap:8px;margin-top:6px">
-          <div style="flex:1"><label class="flab">类型</label>
-            <select id="ceType"><option value="">待补充</option><option value="bg">bg</option><option value="bl">bl</option><option value="无cp">无cp</option></select></div>
-          <div style="flex:1"><label class="flab">当前版本</label><input id="ceVer" placeholder="如：精版"></div>
-        </div>
-
-        <div class="sub" style="font-weight:700;margin:10px 0 2px">价格与打包</div>
-        <div class="row" style="gap:12px;align-items:center">
-          <label class="chk" style="flex:0 0 auto"><input type="radio" name="cePayMode" id="ceFree" value="free"> 免费</label>
-          <label class="chk" style="flex:0 0 auto"><input type="radio" name="cePayMode" id="cePaid" value="paid"> 付费</label>
-        </div>
-        <div id="cePriceRow" class="hide" style="margin-top:6px">
-          <div class="row" style="gap:8px">
-            <div style="flex:1"><label class="flab">单本价（元）</label><input id="cePrice" type="number" step="0.01" min="0"></div>
-            <div style="flex:1"><label class="flab">上新价/活动价（可选）</label><input id="cePromo" type="number" step="0.01" min="0" placeholder="留空 = 无"></div>
-          </div>
-        </div>
-        <label class="flab">打包组</label>
-        <select id="ceBundleId"></select>
-        <div class="sub" id="ceNoBundleHint" style="display:none">还没有打包组：先去「打包组管理」新建，再回来选</div>
-
-        <div class="sub" style="font-weight:700;margin:10px 0 2px">图片与备注</div>
-        <label class="flab">封面（默认自动提取母本封面；也可上传替换）</label>
-        <div class="row" style="gap:8px;align-items:flex-start">
-          <img id="ceCoverImg" alt="" style="width:44px;height:60px;object-fit:cover;border-radius:4px;background:#eee;display:none">
-          <div id="ceCoverNone" class="sub" style="width:44px;height:60px;display:flex;align-items:center;justify-content:center;text-align:center;background:#f2f0ea;border-radius:4px;font-size:10px">暂无封面</div>
-          <div style="flex:1;min-width:0">
-            <div class="row" style="gap:6px;flex-wrap:wrap">
-              <button type="button" class="mini" id="ceCoverUp" style="white-space:nowrap">上传封面</button>
-              <button type="button" class="mini" id="ceExtract" style="white-space:nowrap">从母本重新提取</button>
-              <button type="button" class="mini" id="ceCoverClr" style="white-space:nowrap;color:var(--bad)">清除封面</button>
-            </div>
-            <div class="sub" id="ceExtractHint" style="margin-top:4px"></div>
-          </div>
-        </div>
-        <input type="file" id="ceCoverFile" accept="image/*" style="display:none">
-        <label class="flab" style="margin-top:8px">预览图（可多张，公开页点开左右滑动）</label>
-        <div id="cePvGrid" class="row" style="gap:6px;flex-wrap:wrap;margin-top:4px"></div>
-        <div class="row" style="margin-top:6px">
-          <button type="button" class="mini" id="cePvUp" style="white-space:nowrap">上传预览图</button>
-          <input type="file" id="cePvFile" accept="image/*" multiple style="display:none">
-          <span class="sub" id="cePvHint" style="font-size:11px">支持多选，自动压缩上传</span>
-        </div>
-        <label class="flab">备注</label><input id="ceNote" placeholder="如：上新 / 仅单购 / 参与打包">
-
-        <div class="sub" style="font-weight:700;margin:10px 0 2px">展示设置</div>
-        <label class="chk"><input type="checkbox" id="ceActive"> 上架展示（公开书单可见）</label>
+  <!-- 书单条目编辑弹层：顶部四段（常改/基础/图片/展示），底部保存固定，手机全屏 -->
+  <div id="catEditWrap" class="hide cat-edit-wrap">
+    <div class="card cat-edit-box">
+      <div class="cat-edit-head">
+        <h2 style="margin:0" id="catEditTitle">编辑书单条目</h2>
+        <button type="button" class="mini" id="ceCloseTop">返回</button>
       </div>
-      <div style="border-top:1px solid var(--line)">
-        <!-- 进度条固定在弹窗底部：滚到哪都能看到上传/提取进度 -->
-        <div id="ceProgWrap" class="hide" style="padding:8px 14px 0">
+      <div class="steps cat-edit-tabs" id="ceTabs">
+        <button type="button" data-cetab="quick" class="on">常改</button>
+        <button type="button" data-cetab="base">基础</button>
+        <button type="button" data-cetab="img">图片</button>
+        <button type="button" data-cetab="show">展示</button>
+      </div>
+      <div class="cat-edit-body" id="ceBody">
+        <input type="hidden" id="ceId">
+
+        <!-- 常改：上架、免费/付费、价格、打包组、备注 -->
+        <div class="ce-pane" data-cepane="quick">
+          <label class="chk"><input type="checkbox" id="ceActive"> 上架展示（公开书单可见）</label>
+          <div class="sub" style="font-weight:700;margin:10px 0 4px">价格</div>
+          <div class="row" style="gap:12px;align-items:center">
+            <label class="chk" style="flex:0 0 auto"><input type="radio" name="cePayMode" id="ceFree" value="free"> 免费</label>
+            <label class="chk" style="flex:0 0 auto"><input type="radio" name="cePayMode" id="cePaid" value="paid"> 付费</label>
+          </div>
+          <div id="cePriceRow" class="hide" style="margin-top:6px">
+            <div class="row" style="gap:8px">
+              <div style="flex:1;min-width:0"><label class="flab">单本价（元）</label><input id="cePrice" type="number" step="0.01" min="0"></div>
+              <div style="flex:1;min-width:0"><label class="flab">活动价（可选）</label><input id="cePromo" type="number" step="0.01" min="0" placeholder="留空 = 无"></div>
+            </div>
+          </div>
+          <label class="flab">打包组</label>
+          <select id="ceBundleId"></select>
+          <div class="sub" id="ceNoBundleHint" style="display:none">还没有打包组：先去「打包组管理」新建，再回来选</div>
+          <label class="flab">备注（公开页展示，留空不显示）</label>
+          <input id="ceNote" placeholder="如：上新 / 仅单购 / 参与打包">
+        </div>
+
+        <!-- 基础：书名/作者/类型/版本（默认收起在第二段，降低首屏压力） -->
+        <div class="ce-pane hide" data-cepane="base">
+          <label class="flab">书名</label><input id="ceTitle" placeholder="展示书名">
+          <label class="flab">作者</label><input id="ceAuthor" placeholder="留空显示「待补充」">
+          <div class="row" style="gap:8px;margin-top:4px">
+            <div style="flex:1;min-width:0"><label class="flab">类型</label>
+              <select id="ceType"><option value="">待补充</option><option value="bg">bg</option><option value="bl">bl</option><option value="无cp">无cp</option></select></div>
+            <div style="flex:1;min-width:0"><label class="flab">当前版本</label><input id="ceVer" placeholder="如：精版"></div>
+          </div>
+        </div>
+
+        <!-- 图片：封面 + 预览图 -->
+        <div class="ce-pane hide" data-cepane="img">
+          <label class="flab">封面（默认自动提取母本封面；也可上传替换）</label>
+          <div class="row" style="gap:8px;align-items:flex-start">
+            <img id="ceCoverImg" alt="" style="width:54px;height:72px;object-fit:cover;border-radius:5px;background:#eee;display:none">
+            <div id="ceCoverNone" class="sub" style="width:54px;height:72px;display:flex;align-items:center;justify-content:center;text-align:center;background:#f2f0ea;border-radius:5px;font-size:10px">暂无封面</div>
+            <div style="flex:1;min-width:0">
+              <div class="row" style="gap:6px;flex-wrap:wrap">
+                <button type="button" class="mini" id="ceCoverUp" style="white-space:nowrap">上传封面</button>
+                <button type="button" class="mini" id="ceExtract" style="white-space:nowrap">从母本重新提取</button>
+                <button type="button" class="mini" id="ceCoverClr" style="white-space:nowrap;color:var(--bad)">清除封面</button>
+              </div>
+              <div class="sub" id="ceExtractHint" style="margin-top:4px"></div>
+            </div>
+          </div>
+          <input type="file" id="ceCoverFile" accept="image/*" style="display:none">
+          <label class="flab" style="margin-top:12px">预览图（多张，点图看大图；公开页左右滑动）</label>
+          <div id="cePvGrid" class="pv-grid"></div>
+          <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:6px">
+            <button type="button" class="mini" id="cePvUp" style="white-space:nowrap">上传预览图（可多选）</button>
+            <input type="file" id="cePvFile" accept="image/*" multiple style="display:none">
+            <span class="sub" id="cePvHint" style="font-size:11px">自动压缩为 WebP，点图可看大图</span>
+          </div>
+        </div>
+
+        <!-- 展示：上架展示 + 排序说明 -->
+        <div class="ce-pane hide" data-cepane="show">
+          <label class="chk"><input type="checkbox" id="ceActive2"> 上架展示（公开书单可见）</label>
+          <div class="sub" style="margin-top:10px;line-height:1.8">
+            排序：在书单列表卡片右侧「更多 ▾」里用「上移 / 下移」调整；排在前面的条目在公开书单里也排在前面。
+          </div>
+        </div>
+      </div>
+      <div class="cat-edit-foot">
+        <div id="ceProgWrap" class="hide" style="margin-bottom:6px">
           <div style="height:6px;background:#e9e4d8;border-radius:3px;overflow:hidden"><div id="ceProgBar" style="height:100%;width:0%;background:var(--brand);transition:width .18s"></div></div>
           <div class="sub" id="ceProgTxt" style="margin-top:3px"></div>
         </div>
-        <div style="padding:10px 14px;display:flex;gap:8px;align-items:center">
+        <div class="row" style="gap:8px;align-items:center">
           <button class="btn sm" id="ceSave">保存</button>
           <button class="btn sm ghost" id="ceCancel">取消</button>
           <span class="sub" id="ceErr"></span>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- 预览图大图查看 -->
+  <div id="catPvModal" class="modal hide" style="z-index:70">
+    <div class="modal-box" style="background:transparent;box-shadow:none;padding:0;max-width:94vw">
+      <img id="catPvBig" src="" alt="" style="max-width:94vw;max-height:82vh;border-radius:8px;display:block;background:#eee;margin:0 auto">
+      <button type="button" class="mini" id="catPvClose" style="display:block;margin:8px auto 0">关闭</button>
     </div>
   </div>
 
@@ -2688,6 +3676,7 @@ const ADMIN_HTML = `<!doctype html>
           <button class="btn" id="pmNdGo">批量打标并生成网盘链接</button>
           <button class="btn sm ghost" id="pmNdCopyAll">复制交付清单</button>
         </div>
+        <div id="pmNdSel" class="sub" style="margin-top:6px" aria-live="polite"></div>
         <div id="pmNdOut" class="sub" style="margin-top:8px" aria-live="polite"></div>
         <textarea id="pmNdList" rows="10" readonly style="width:100%;margin-top:8px;display:none;
           font-family:inherit" placeholder="网盘交付清单会出现在这里"></textarea>
@@ -2754,14 +3743,17 @@ const ADMIN_HTML = `<!doctype html>
         <button class="btn sm ghost" id="ppToScope">设为本书领取范围</button>
         <button class="btn sm ghost" id="ppScopeMarked">只限已打标的人</button>
       </div>
-      <div class="sub" style="margin-top:8px;line-height:1.7">
-        名单是<b>全局</b>的：一个人一条，与书无关（一人一码，所有书通用）；
-        「已出书」才按当前书算。勾了人就按勾的来，没勾就按上面的来源。
-      </div>
-      <div class="banner warn" style="margin-top:8px;line-height:1.7">
-        <b>选分组只是选人，不等于「只能这组领」。</b>
-        要限制领取范围，点上面的「设为本书领取范围」；否则拿到链接的任何 QQ 都能领。
-      </div>
+      <details class="fold" style="margin-top:8px">
+        <summary>名单口径与分享范围说明</summary>
+        <div class="sub" style="margin-top:6px;line-height:1.7">
+          名单是<b>全局</b>的：一个人一条，与书无关（一人一码，所有书通用）；
+          「已出书」才按当前书算。勾了人就按勾的来，没勾就按上面的来源。
+        </div>
+        <div class="banner warn" style="margin-top:6px;line-height:1.7">
+          <b>选分组只是选人，不等于「只能这组领」。</b>
+          要限制领取范围，点上面的「设为本书领取范围」；否则拿到链接的任何 QQ 都能领。
+        </div>
+      </details>
       <div id="ppOut"></div>
     </div>
   </div>
@@ -2845,10 +3837,13 @@ const ADMIN_HTML = `<!doctype html>
       <div class="sub dvout" id="dvOut" aria-live="polite" style="min-height:16px"></div>
       <div class="sub" style="margin:14px 0 6px">领取码 <span id="codeCount">0</span></div>
       <div class="sub" id="codeScopeHint" style="margin-bottom:8px"></div>
-      <div class="sub" style="margin-bottom:8px">
-        一人一码，所有书通用 —— 发新书不用重新发码。码被人转发出去就点「换码」。
-        下面的名单、出书/下载状态都按当前选中的书计算。
-      </div>
+      <details class="fold" style="margin-bottom:8px">
+        <summary>码与状态口径说明</summary>
+        <div class="sub" style="margin-top:6px;line-height:1.7">
+          一人一码，所有书通用 —— 发新书不用重新发码。码被人转发出去就点「换码」。
+          下面的名单、出书/下载状态都按当前选中的书计算。
+        </div>
+      </details>
       <!-- 窗口状态：窗口关了读者全是 410，但码本身状态不变，不写出来运营会以为"码坏了" -->
       <div id="codeWin" class="sub" style="margin-bottom:8px"></div>
       <div class="row" style="margin-bottom:8px">
@@ -2869,8 +3864,8 @@ const ADMIN_HTML = `<!doctype html>
       </details>
       <!-- 批量栏（一条）：勾选后才出现，收起态不放大按钮，避免误触 -->
       <div id="ckBar" class="batchbar hide">
-        <label class="chk"><input type="checkbox" id="ckAll"> 全选</label>
-        <span class="sub" id="ckN">已选 0 人</span>
+        <label class="chk"><input type="checkbox" id="ckAll"> 全选当前显示</label>
+        <span class="sub" id="ckN">已选 0 条</span>
         <button class="btn sm ghost" id="ckRevoke" style="color:var(--bad)">作废</button>
         <button class="btn sm ghost" id="ckActive">恢复</button>
         <button class="btn sm ghost" id="ckReset">重置次数</button>
@@ -2880,8 +3875,11 @@ const ADMIN_HTML = `<!doctype html>
         <button class="btn sm" id="ckIssue" title="给勾选的「未发码」的人批量发码">给选中的人发码</button>
       </div>
       <div id="codeList"><div class="empty">加载中…</div></div>
-      <div class="sub" style="margin-top:10px">点暗号可直接改；「作废」后该码立即失效但不删数据。<br>
-        批量「重置领取码」会给旧码换新暗号（上限同步 5 次），旧码立即失效，记得重新通知读者。</div>
+      <details class="fold" style="margin-top:10px">
+        <summary>暗号 / 作废 / 换码说明</summary>
+        <div class="sub" style="margin-top:6px;line-height:1.7">点暗号可直接改；「作废」后该码立即失效但不删数据。<br>
+          批量「重置领取码」会给旧码换新暗号（上限同步 5 次），旧码立即失效，记得重新通知读者。</div>
+      </details>
     </div>
   </div>
   </div><!-- /#tab-codes -->
@@ -2896,8 +3894,16 @@ const ADMIN_HTML = `<!doctype html>
     <div id="lkPaneDl">
       <div class="card">
         <h2>分享链接（按书 · <span id="lkCount">0</span> 条）</h2>
-        <div class="sub">一条链接只对应一本书：发到群里，读者打开后填 QQ + 领取码。
-          有效期 = 这本书的分享截止时间。<b>生成入口在发码中心 ④「生成分享链接」</b>，这里只做管理。</div>
+        <details class="fold">
+          <summary>链接说明</summary>
+          <div class="sub" style="margin-top:6px;line-height:1.7">一条链接只对应一本书：发到群里，读者打开后填 QQ + 领取码。
+            有效期 = 这本书的分享截止时间。<b>生成入口在发码中心 ④「生成分享链接」</b>，这里只做管理。</div>
+        </details>
+        <div class="steps" id="lkFilter" style="margin:8px 0">
+          <button type="button" data-lf="all" class="on">全部</button>
+          <button type="button" data-lf="live">有效</button>
+          <button type="button" data-lf="dead">失效</button>
+        </div>
         <div class="row" style="margin-top:8px">
           <button class="btn sm ghost" id="doLkPurge">清除已过期 / 已作废</button>
         </div>
@@ -2914,8 +3920,11 @@ const ADMIN_HTML = `<!doctype html>
     <div id="lkPaneNd" class="hide">
       <div class="card">
         <h2>网盘备用链接（蓝奏云 · <span id="ndCount2">0</span> 条）</h2>
-        <div class="sub">读者因网络问题下载不了时，在「发码中心-交付与状态」点某人的【网盘】生成。
-          默认 <b>1 天</b>有效，到期由定时任务删除网盘文件；这里也可以手动删除（同时删网盘成品）。</div>
+        <details class="fold">
+          <summary>网盘链接说明</summary>
+          <div class="sub" style="margin-top:6px;line-height:1.7">读者因网络问题下载不了时，在「发码中心-交付与状态」点某人的【网盘】生成。
+            默认 <b>1 天</b>有效，到期由定时任务删除网盘文件；这里也可以手动删除（同时删网盘成品）。</div>
+        </details>
         <div class="row" style="margin-top:8px">
           <button class="btn sm ghost" id="doNdRefresh">刷新列表</button>
           <span class="sub" id="ndOut"></span>
@@ -2958,19 +3967,22 @@ const ADMIN_HTML = `<!doctype html>
         <button class="btn sm fix" id="mBookSave">保存</button>
       </div>
       <div class="sub" id="mBookHint" style="margin-top:6px"></div>
-      <div class="sub" style="margin-top:8px;line-height:1.9">
-        每个 IP 每天 <span id="mIp">10</span> 次。除「每本书每天」外都是<b>部署级参数</b>（改 <code>.env</code> 后重新部署才生效），
-        页面只读；「每本书每天」保存在数据库里，改完立即生效。
-      </div>
+      <details class="fold" style="margin-top:8px">
+        <summary>策略口径说明</summary>
+        <div class="sub" style="line-height:1.9;margin-top:6px">
+          每个 IP 每天 <span id="mIp">10</span> 次。除「每本书每天」外都是<b>部署级参数</b>（改 <code>.env</code> 后重新部署才生效），
+          页面只读；「每本书每天」保存在数据库里，改完立即生效。
+        </div>
+      </details>
     </div>
 
-    <div class="card">
-      <h2>怎么配通道</h2>
-      <div class="sub" style="line-height:1.9">
+    <details class="fold card" style="padding:10px 12px">
+      <summary><b>怎么配通道</b></summary>
+      <div class="sub" style="line-height:1.9;margin-top:6px">
         四家任选其一即可用：Resend / Brevo / SendPulse / SMTP2GO。在部署环境填对应 key 与发件人，
         这里会自动显示「可用 / 未配置」。一家失败会冷却 5 分钟后自动换下一家。
       </div>
-    </div>
+    </details>
   </div>
 
   <!-- 管理口令 -->
@@ -2986,8 +3998,53 @@ const ADMIN_HTML = `<!doctype html>
     </div>
   </div>
 
+  <!-- 归档与重打 -->
+  <div id="tab-archive" class="hide">
+    <div class="card">
+      <h2>归档与重生成设置</h2>
+      <div class="row" style="flex-wrap:wrap;gap:10px">
+        <label class="sub"><input type="checkbox" id="arEnabled"> 开启自动归档</label>
+        <label class="sub">默认 N 天 <input id="arDays" type="number" min="1" max="365" style="width:76px"></label>
+        <label class="sub"><input type="checkbox" id="arRegen"> 开启清理后自动重生成</label>
+      </div>
+      <div class="row" style="flex-wrap:wrap;gap:10px">
+        <label class="sub">每书每日重生成次数 <input id="arRegenDaily" type="number" min="1" max="20" style="width:68px"></label>
+        <label class="sub">重生成码有效小时 <input id="arRegenHours" type="number" min="1" max="168" style="width:68px"></label>
+        <button class="btn sm" id="arSave">保存全局设置</button>
+        <span class="sub" id="arSaveOut"></span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>B2 归档与容量</h2>
+      <div id="arB2" class="sub" style="line-height:1.9">读取中…</div>
+      <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
+        <button class="btn sm ghost" id="arGc">清理历史版本成品</button>
+        <button class="btn sm ghost" id="arRefresh">刷新</button>
+        <span class="sub" id="arGcOut"></span>
+      </div>
+      <div id="arFail" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <h2>按书归档策略 <span class="sub">勾选后可批量立即归档</span></h2>
+      <div id="arBooks"><div class="empty">加载中…</div></div>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:8px">
+        <button class="btn sm" id="arBatch">立即归档所选</button>
+        <span class="sub" id="arRunOut"></span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>重生成任务 <span class="sub" id="arTaskN"></span></h2>
+      <div id="arTasks"><div class="empty">加载中…</div></div>
+    </div>
+  </div>
+
   <!-- 系统信息 -->
   <div id="tab-system" class="hide">
+    <div class="card" id="storageCard">
+      <h2>存储与流量 <span class="sub" id="stAt"></span></h2>
+      <div id="storageBody" class="sub" style="line-height:1.9">读取中…</div>
+      <button class="btn sm ghost" id="stRefresh" style="margin-top:8px">刷新</button>
+    </div>
     <div class="card">
       <h2>存储配额</h2>
       <div class="mnum" id="sysUsed">—</div>
@@ -3006,6 +4063,32 @@ const ADMIN_HTML = `<!doctype html>
       </div>
       <div id="depsList"><div class="empty">进入本页会自动检测</div></div>
       <button class="btn sm ghost" id="depsRun" style="margin-top:8px">重新检测</button>
+    </div>
+    <div class="card">
+      <h2>备份与恢复 <span class="sub" id="bkAt"></span></h2>
+      <div class="sub" id="bkMeta" style="line-height:1.8">读取中…</div>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap">
+        <button class="btn sm" id="bkRun">立即备份</button>
+        <button class="btn sm ghost" id="bkRefresh">刷新</button>
+      </div>
+      <div id="bkList" style="margin-top:8px"></div>
+      <details class="fold" style="margin-top:8px">
+        <summary>怎么恢复</summary>
+        <div class="sub" style="line-height:1.8;margin-top:6px">
+          1) 下载最新备份 JSON（含全部表数据与建表语句）；<br>
+          2) 新建一个空的 Turso 库，先执行 schema 建表，再把 JSON 里的表数据导回；<br>
+          3) R2 对象另行保留：books/（母本）、covers/（封面与预览）、out/（成品）；<br>
+          4) 新库 URL/Token 填回配置 → 重新部署 → 依赖体检 → 抽样下载一本验证。
+        </div>
+      </details>
+    </div>
+    <div class="card">
+      <h2>操作审计 <span class="sub" id="auditN"></span></h2>
+      <div class="row" style="margin-bottom:8px">
+        <input id="auditQ" placeholder="搜索动作 / 对象 / 明细">
+        <button class="btn sm ghost fix" id="auditRun">查询</button>
+      </div>
+      <div id="auditList"><div class="empty">加载中…</div></div>
     </div>
   </div>
 
@@ -3129,7 +4212,7 @@ const ADMIN_HTML = `<!doctype html>
 <script>
 (function(){
 "use strict";
-var S = { bookId: 1, bookAuto: true, books: [], codes: [], tsv: "", ck: {}, ckNo: {}, versionTotal: 0, openOld: {} };   // 只有 S.bookId 一个当前书；openOld 记每本书历史版本是否展开
+var S = { bookId: 1, bookAuto: true, books: [], codes: [], tsv: "", ck: {}, ckNo: {}, versionTotal: 0, openOld: {}, openCust: {}, custAll: {} };   // 只有 S.bookId 一个当前书；openOld 记每本书历史版本是否展开
 function $(id){ return document.getElementById(id); }
 /* 版本显示名：只用母本名/标签。运营自己会用文件名区分，
  * 我们不加 "v1/v2" —— 多格式书的第二份不是版本更新，编号只会误导。 */
@@ -3293,6 +4376,7 @@ var PANES = {
   share:    ["share"],
   mail:     ["mail"],
   books:    ["books"],        // 母本/成品/溯源 是它的内部分页，不再各占一个导航项
+  archive:  ["archive"],      // 2026-12-30 冷归档 / 重生成任务
   catalog:  ["catalog"],      // 2026-12-19 公开书单（书单管理）
   contacts: ["contacts"],
   password: ["pw"],
@@ -3304,6 +4388,7 @@ var TITLES = {
   share:    ["分享链接管理", "只管理已生成的链接（生成入口在发码中心 ④）"],
   mail:     ["邮件管理", "通道状态、领取码策略、测试收件邮箱"],
   books:    ["书籍管理", "母本 / 成品 / 溯源 三页合一"],
+  archive:  ["归档与重打", "B2 冷归档、滚动清理、重生成任务"],
   catalog:  ["书单管理", "配置公开书单（/books/<token>）、打包组、书单分享链接"],
   contacts: ["联系人", "分组、黑名单"],
   password: ["管理口令", "修改登录口令"],
@@ -3329,8 +4414,10 @@ function switchTab(which){
     PANES[k].forEach(function(pane){ $("tab-" + pane).classList.add("hide"); });
   });
   (PANES[which] || []).forEach(function(pane){ $("tab-" + pane).classList.remove("hide"); });
-  /* 2026-12-19：书单管理是全站级配置，不带「当前书」条 */
-  if ($("bookBar")) $("bookBar").classList.toggle("hide", which === "catalog");
+  /* 2026-12-26：只有依赖「当前书」的三类页保留当前书条；工作台/书单/联系人/邮件/口令/系统信息都不挂，
+   * 避免在不相关页占首屏，也避免被误解成全局范围。 */
+  if ($("bookBar")) $("bookBar").classList.toggle("hide",
+    !(which === "books" || which === "codes" || which === "share"));
   var t = TITLES[which] || ["", ""];
   $("pageTitle").textContent = t[0];
   $("pageSub").textContent = t[1];
@@ -3395,9 +4482,10 @@ var PANE_BOOT = {
     booksTab(want || BOOKS_TAB);
     if ((want || BOOKS_TAB) === "trace") loadTraceHistory();
   },
-  contacts: function(){ loadGroups(); loadBlocklist(); },
+  contacts: function(){ ctTab("groups"); loadGroups(); loadBlocklist(); },
+  archive: function(){ loadArchive(); },
   password: function(){ /* 静态表单 */ },
-  system: function(){ loadQuota(); loadSysInfo(); loadDeps(false); }
+  system: function(){ loadQuota(); loadSysInfo(); loadStorage(); loadDeps(false); loadBackup(); loadAudit(); }
 };
 Array.prototype.forEach.call(document.querySelectorAll("#nav a"), function(a){
   a.setAttribute("role", "link");
@@ -3420,6 +4508,14 @@ function codeStep(n) {
   /* 四步：① 书籍 ② 领取人 ③ 发码方式 ④ 交付与状态 */
   CODE_STEP = Math.min(4, Math.max(1, Number(n) || 1));
   var map = { 1: "book", 2: "people", 3: "gen", 4: "list" };
+  /* 2026-12-26：进 ② 领取人时重拉名单 —— ④ 里下载/重置/作废后，
+   * PP.list 的 left_min 还是上次加载的旧值，与 ④ 对不上。 */
+  if (CODE_STEP === 2 && typeof PP !== "undefined" && PP.loaded) {
+    setTimeout(function () { ppLoad(false); }, 0);
+  }
+  if (CODE_STEP === 4 && typeof loadCodes === "function") {
+    setTimeout(loadCodes, 0);
+  }
   /* 进 ③ 就把没跑完的批次接回来（刷新后进度不再丢） */
   if (CODE_STEP === 3) {
     if (typeof resumeMark === "function") setTimeout(resumeMark, 60);
@@ -3479,6 +4575,7 @@ $("codeSteps").onclick = function (e) {
 function loadBooks(){
   return api("/api/admin/books").then(function(r){
     S.books = (r.data && r.data.books) || [];
+    S.archCfg = (r.data && r.data.archive) || {};
     var optHtml = S.books.map(function(b){
       return '<option value="' + b.id + '">#' + b.id + ' ' + esc(b.title) +
              ' · ' + (Math.round((b.size || 0) / 1048576 * 10) / 10) + 'MB' +
@@ -3682,42 +4779,92 @@ function fillVersionSelect(selId) {
   }).join("");
 }
 
-/* ---------------- 分组 / 黑名单 ---------------- */
-var CG = { groups: [], gid: 0, members: [] };
+/* ---------------- 联系人：四个子标签（分组 / 批量加人 / 导出 / 黑名单） ----------------
+ * 2026-12-26：原来 5 个功能平铺一屏，手机 375px 下按钮挤压、分组名被截断。
+ * 现在一屏只干一件事；分组列表是紧凑两行卡片，「查看成员」进独立成员视图。 */
+var CG = { groups: [], gid: 0, members: [], sel: false, chosen: {}, view: "list", gq: "", mq: "", memSeq: 0 };
+var CT_TAB = "groups";
+var CT_PANES = { groups: "ctPaneGroups", batch: "ctPaneBatch", export: "ctPaneExport", block: "ctPaneBlock" };
+function ctTab(tab) {
+  CT_TAB = CT_PANES[tab] ? tab : "groups";
+  if ($("ctTabs")) Array.prototype.forEach.call($("ctTabs").querySelectorAll("button[data-ct]"), function (b) {
+    var on = b.getAttribute("data-ct") === CT_TAB;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  Object.keys(CT_PANES).forEach(function (k) {
+    var el = $(CT_PANES[k]);
+    if (el) el.classList.toggle("hide", k !== CT_TAB);
+  });
+  if (CT_TAB === "batch" && typeof bgRenderChips === "function") bgRenderChips();
+}
+if ($("ctTabs")) $("ctTabs").onclick = function (e) {
+  var b = e.target && e.target.closest ? e.target.closest("button[data-ct]") : null;
+  if (b) ctTab(b.getAttribute("data-ct"));
+};
 
-/* ---------------- 黑名单 ----------------
- * 这块曾经在重构里整段丢失：PANE_BOOT 还在调 loadBlocklist()，
- * 于是每次进"联系人"都抛 ReferenceError，页面顶部弹红条（运营 2026-11-27 反馈）。
- * 现在补回来，并且和分组共用同一套交互。 */
+/* ---------------- 黑名单 ---------------- */
+var BL = { list: [], q: "" };
+function blRender() {
+  var box = $("blList"); if (!box) return;
+  var q = String(BL.q || "").trim().toLowerCase();
+  var list = (BL.list || []).filter(function (x) {
+    return !q || String(x.qq).toLowerCase().indexOf(q) >= 0 ||
+      String(x.reason || "").toLowerCase().indexOf(q) >= 0;
+  });
+  if (!(BL.list || []).length) {
+    box.innerHTML = '<div class="empty">黑名单是空的。被拉黑的人无论有没有码都领不到。</div>';
+    return;
+  }
+  if (!list.length) { box.innerHTML = '<div class="empty">没有匹配「' + esc(BL.q) + '」的记录</div>'; return; }
+  box.innerHTML = list.map(function (x) {
+    return '<div class="lkrow">' +
+      '<div class="lkq"><b>' + esc(x.qq) + '</b>' +
+        '<span class="sub">' + esc(x.reason || "无备注") + ' · ' + fpTime(x.created_at) + '</span></div>' +
+      '<button class="mini" data-ble="' + x.id + '" data-nm="' + esc(x.qq) +
+        '" data-reason="' + esc(x.reason || "") + '">改备注</button>' +
+      '<button class="mini" data-blun="' + x.id + '" data-qq="' + esc(x.qq) + '">解除</button>' +
+    '</div>';
+  }).join("");
+  Array.prototype.forEach.call(box.querySelectorAll("[data-ble]"), function (b) {
+    b.onclick = function () {
+      var id = Number(b.getAttribute("data-ble"));
+      openForm("修改拉黑备注 · " + b.getAttribute("data-nm"), [
+        { k: "reason", label: "拉黑备注/原因", value: b.getAttribute("data-reason") || "", ph: "如：倒卖 / 误加" }
+      ], function (v) {
+        var reason = String(v.reason == null ? "" : v.reason).trim();
+        api("/api/admin/blocklist/" + id, { method: "PATCH", body: { reason: reason } }).then(function (r) {
+          var d = r.data || {};
+          if (!d.ok) { toast(d.error || "保存失败", "err"); return; }
+          closeForm(); toast("备注已更新", "ok"); loadBlocklist();
+        }, function () { toast("网络异常", "err"); });
+      });
+    };
+  });
+  Array.prototype.forEach.call(box.querySelectorAll("[data-blun]"), function (b) {
+    b.onclick = function () {
+      var id = b.getAttribute("data-blun"), qq = b.getAttribute("data-qq");
+      uiAsk({ title: "解除拉黑", ok: "解除",
+              html: "解除后 " + qq + " 立刻恢复领取资格（仍要满足分享范围）。" },
+        function () {
+          api("/api/admin/blocklist/" + id, { method: "DELETE" }).then(function () {
+            toast("已解除", "ok");
+            loadBlocklist(); loadGroups();
+          });
+        });
+    };
+  });
+}
 function loadBlocklist(){
   return api("/api/admin/blocklist").then(function(r){
-    var list = (r.data && r.data.blocklist) || [];
-    var box = $("blList");
-    if (!box) return;
-    box.innerHTML = list.length ? list.map(function(x){
-      return '<div class="lkrow">' +
-        '<div class="lkq"><b>' + esc(x.qq) + '</b>' +
-          '<span class="sub">' + esc(x.reason || "无备注") + ' · ' + fpTime(x.created_at) + '</span></div>' +
-        '<button class="mini" data-blun="' + x.id + '" data-qq="' + esc(x.qq) + '">解除</button>' +
-      '</div>';
-    }).join("") : '<div class="empty">黑名单是空的。被拉黑的人无论有没有码都领不到。</div>';
-    Array.prototype.forEach.call(box.querySelectorAll("[data-blun]"), function (b) {
-      b.onclick = function () {
-        var id = b.getAttribute("data-blun"), qq = b.getAttribute("data-qq");
-        uiAsk({ title: "解除拉黑", ok: "解除",
-                html: "解除后 " + qq + " 立刻恢复领取资格（仍要满足分享范围）。" },
-          function () {
-            api("/api/admin/blocklist/" + id, { method: "DELETE" }).then(function () {
-              toast("已解除", "ok");
-              loadBlocklist(); loadGroups();
-            });
-          });
-      };
-    });
+    BL.list = (r.data && r.data.blocklist) || [];
+    if ($("ctBlockN")) $("ctBlockN").textContent = String(BL.list.length);
+    blRender();
   }, function () {
     if ($("blList")) $("blList").innerHTML = '<div class="bad">读取失败，点右上角刷新试试</div>';
   });
 }
+if ($("blSearch")) $("blSearch").oninput = function () { BL.q = this.value || ""; blRender(); };
 $("doBlAdd").onclick = function () {
   var btn = this;
   var qqs = parseQQ($("blQQ").value || "");
@@ -3749,249 +4896,375 @@ $("doBlPurge").onclick = function () {
     });
 };
 
+/* ---------------- 分组列表（紧凑两行卡片） ---------------- */
+function grpFiltered() {
+  var q = String(CG.gq || "").trim().toLowerCase();
+  return (CG.groups || []).filter(function (g) {
+    return !q || String(g.name || "").toLowerCase().indexOf(q) >= 0;
+  });
+}
+function renderGrpList() {
+  var box = $("grpList"); if (!box) return;
+  if (!(CG.groups || []).length) {
+    box.innerHTML = '<div class="card"><div class="empty">还没有分组。先建一个，比如「第一批」。</div></div>';
+    return;
+  }
+  var gs = grpFiltered();
+  if (!gs.length) {
+    box.innerHTML = '<div class="card"><div class="empty">没有匹配「' + esc(CG.gq) + '」的分组</div></div>';
+    return;
+  }
+  box.innerHTML = '<div class="card">' + gs.map(function (g) {
+    return '<div class="gcard">' +
+      '<div class="gcard-t"><b class="gname">' + esc(g.name) + '</b>' +
+        '<span class="tag">' + (g.members || 0) + ' 人</span></div>' +
+      (g.note ? '<div class="sub gcard-note">' + esc(g.note) + '</div>' : '') +
+      '<div class="gcard-o">' +
+        '<button class="mini" data-gv="' + g.id + '">查看成员</button>' +
+        '<button class="mini" data-gc="' + g.id + '" data-nm="' + esc(g.name) +
+          '" title="跳转发码中心并预选本组">发码</button>' +
+        '<details class="dots"><summary>更多 ▾</summary><div class="dotmenu">' +
+          '<button type="button" data-gr="' + g.id + '" data-nm="' + esc(g.name) + '">改名</button>' +
+          '<button type="button" data-ge="' + g.id + '" data-nm="' + esc(g.name) +
+            '" data-note="' + esc(g.note || "") + '" data-sort="' + (g.sort || 0) + '">编辑</button>' +
+          '<button type="button" class="bad" data-gd="' + g.id + '" data-nm="' + esc(g.name) + '">删除</button>' +
+        '</div></details>' +
+      '</div></div>';
+  }).join("") + '</div>';
+  Array.prototype.forEach.call(box.querySelectorAll("[data-gv]"), function (x) {
+    x.onclick = function () { cgOpenMembers(Number(x.getAttribute("data-gv"))); };
+  });
+  Array.prototype.forEach.call(box.querySelectorAll("[data-gc]"), function (x) {
+    x.onclick = function () {
+      var gid = Number(x.getAttribute("data-gc")), nm = x.getAttribute("data-nm") || "";
+      uiAsk({ title: "去发码中心", ok: "去预选",
+              html: "跳转到发码中心并预选分组「" + nm + "」？\\n\\n只是预选目标，不会立刻发码。" },
+        function () {
+          PP.src = "group";
+          PP.gids = (gid ? [gid] : []);
+          PP.gid = gid;
+          PP.sel = {};
+          S.targetStale = false;
+          ppSaveSel();
+          if (typeof codeMode === "function") codeMode("book");
+          switchTab("codes");
+          codeStep(2);
+          ppRenderSrc(); ppLoad();
+          toast("已按分组「" + nm + "」预选，确认目标后去 ③ 发码", "ok");
+        });
+    };
+  });
+  Array.prototype.forEach.call(box.querySelectorAll("[data-gr]"), function (x) {
+    x.onclick = function () {
+      var id = Number(x.getAttribute("data-gr"));
+      openForm("改分组名", [{ k: "name", label: "新名字", value: x.getAttribute("data-nm") }],
+        function (v) {
+          var nm = String(v.name || "").trim();
+          if (!nm) { toast("名字不能为空", "err"); return; }
+          api("/api/admin/groups/" + id, { method: "PATCH", body: { name: nm } })
+            .then(function (res) {
+              if (res.data.ok) { closeForm(); loadGroups(); }
+              else toast(res.data.error || "改名失败", "err");
+            });
+        });
+    };
+  });
+  Array.prototype.forEach.call(box.querySelectorAll("[data-ge]"), function (x) {
+    x.onclick = function () {
+      openForm("编辑分组 · " + x.getAttribute("data-nm"), [
+        { k: "note", label: "备注", value: x.getAttribute("data-note"), ph: "这批人从哪来" },
+        { k: "sort", label: "排序（小的在前）", type: "number", value: x.getAttribute("data-sort") }
+      ], function (v) {
+        api("/api/admin/groups/" + x.getAttribute("data-ge"), {
+          method: "PATCH", body: { note: v.note, sort: Number(v.sort) || 0 }
+        }).then(function (r) {
+          if (r.data.ok) { closeForm(); loadGroups(); }
+          else alert(r.data.error || "保存失败");
+        });
+      });
+    };
+  });
+  Array.prototype.forEach.call(box.querySelectorAll("[data-gd]"), function (x) {
+    x.onclick = function () {
+      var id = Number(x.getAttribute("data-gd"));
+      if (!confirm("删除分组「" + x.getAttribute("data-nm") + "」？\\n\\n只删分组和成员关系，人本身和领取码都不受影响。")) return;
+      api("/api/admin/groups/" + id, { method: "DELETE" })
+        .then(function (res) {
+          var n = (res.data && res.data.cleaned) || 0;
+          var lk = (res.data && res.data.locked) || 0;
+          if (n) {
+            toast("已删除分组：解除 " + n + " 本书的该组范围" +
+                  (lk ? ("，其中 " + lk + " 本已改为仅限已打标的人可领（请去重设范围）") : ""),
+                  lk ? "err" : "ok");
+          }
+          loadGroups();
+        });
+    };
+  });
+}
 function loadGroups(){
   return api("/api/admin/groups").then(function(r){
     CG.groups = (r.data && r.data.groups) || [];
+    if ($("ctGroupN")) $("ctGroupN").textContent = String(CG.groups.length);
+    renderGrpList();
     fillExportGroups();
-    if (!CG.groups.length) {
-      $("grpList").innerHTML = '<div class="empty">还没有分组。先建一个，比如「第一批」。</div>';
-      $("memList").innerHTML = "";
-      $("grpNow").textContent = "";
-      return;
+    if (typeof bgRenderChips === "function") bgRenderChips();
+    if (CG.view === "members") {
+      if (!CG.groups.some(function (g) { return Number(g.id) === Number(CG.gid); })) {
+        CG.view = "list"; cgShowView();
+      } else {
+        cgShowView();
+        loadMembers();
+      }
+    } else {
+      cgShowView();
     }
-    if (!CG.groups.some(function(g){ return g.id === CG.gid; })) CG.gid = CG.groups[0].id;
-    $("grpList").innerHTML = CG.groups.map(function(g){
-      return '<div class="grow' + (g.id === CG.gid ? " on" : "") + '">' +
-        '<span class="gname" data-g="' + g.id + '">' + esc(g.name) + '</span>' +
-        '<span class="tag">' + g.members + ' 人</span>' +
-        '<button class="mini" data-gc="' + g.id + '" data-nm="' + esc(g.name) + '">发码</button>' +
-        '<button class="mini" data-gr="' + g.id + '" data-nm="' + esc(g.name) + '">改名</button>' +
-        '<button class="mini" data-ge="' + g.id + '" data-nm="' + esc(g.name) +
-          '" data-note="' + esc(g.note || "") + '" data-sort="' + (g.sort || 0) + '">编辑</button>' +
-        '<button class="mini bad" data-gd="' + g.id + '" data-nm="' + esc(g.name) + '">删除</button>' +
-      '</div>';
-    }).join("");
-    Array.prototype.forEach.call(document.querySelectorAll("[data-g]"), function(x){
-      x.onclick = function(){ CG.gid = Number(x.getAttribute("data-g")); loadGroups(); };
-    });
-    Array.prototype.forEach.call(document.querySelectorAll("[data-gc]"), function (x) {
-      x.onclick = function () {
-        var gid = Number(x.getAttribute("data-gc"));
-        /* 2026-11-29 X-02：以前只设 PP.gid，多选改造后真正的真相是 PP.gids。
-         * 少了这一句 + 不落盘，就会"报 A 组、发 B 组"。 */
-        PP.src = "group";
-        PP.gids = (gid ? [gid] : []);
-        PP.gid = gid;
-        PP.sel = {};
-        S.targetStale = false;
-        ppSaveSel();
-        switchTab("codes");
-        codeStep(2);
-        ppRenderSrc(); ppLoad();
-        toast("已按分组「" + x.getAttribute("data-nm") + "」预选，确认目标后去 ③ 发码", "ok");
-      };
-    });
-    Array.prototype.forEach.call(document.querySelectorAll("[data-gr]"), function(x){
-      x.onclick = function(){
-        var id = Number(x.getAttribute("data-gr"));
-        openForm("改分组名", [{ k: "name", label: "新名字", value: x.getAttribute("data-nm") }],
-          function(v){
-            var nm = String(v.name || "").trim();
-            if (!nm) { toast("名字不能为空", "err"); return; }
-            api("/api/admin/groups/" + id, { method: "PATCH", body: { name: nm } })
-              .then(function(res){
-                if (res.data.ok) { closeForm(); loadGroups(); }
-                else toast(res.data.error || "改名失败", "err");
-              });
-          });
-      };
-    });
-    Array.prototype.forEach.call(document.querySelectorAll("[data-ge]"), function(x){
-      x.onclick = function(){
-        openForm("编辑分组 · " + x.getAttribute("data-nm"), [
-          { k: "note", label: "备注", value: x.getAttribute("data-note"), ph: "这批人从哪来" },
-          { k: "sort", label: "排序（小的在前）", type: "number", value: x.getAttribute("data-sort") }
-        ], function(v){
-          api("/api/admin/groups/" + x.getAttribute("data-ge"), {
-            method: "PATCH", body: { note: v.note, sort: Number(v.sort) || 0 }
-          }).then(function(r){
-            if (r.data.ok) { closeForm(); loadGroups(); }
-            else alert(r.data.error || "保存失败");
-          });
-        });
-      };
-    });
-    Array.prototype.forEach.call(document.querySelectorAll("[data-gd]"), function(x){
-      x.onclick = function(){
-        var id = Number(x.getAttribute("data-gd"));
-        if (!confirm("删除分组「" + x.getAttribute("data-nm") + "」？\\n\\n只删分组和成员关系，人本身和领取码都不受影响。")) return;
-        api("/api/admin/groups/" + id, { method: "DELETE" })
-          .then(function(res){
-            var n = (res.data && res.data.cleaned) || 0;
-            var lk = (res.data && res.data.locked) || 0;
-            if (n) {
-              toast("已删除分组：解除 " + n + " 本书的该组范围" +
-                    (lk ? ("，其中 " + lk + " 本已改为仅限已打标的人可领（请去重设范围）") : ""),
-                    lk ? "err" : "ok");
-            }
-            loadGroups();
-          });
-      };
-    });
-    loadMembers();
+  }, function () {
+    if ($("grpList")) $("grpList").innerHTML = '<div class="card"><div class="bad">读取失败，点右上角刷新试试</div></div>';
   });
 }
+if ($("grpSearch")) $("grpSearch").oninput = function () { CG.gq = this.value || ""; renderGrpList(); };
 
-/* 联系人导出（2026-12-10）：按分组导出 CSV。
- * 2026-12-13 第 5 条：由单选 select 改为**多选分组**（chips）。
+/* ---------------- 导出联系人（可搜索的多选分组） ----------------
+ * 2026-12-10：按分组导出 CSV；2026-12-13 改多选；2026-12-26 加搜索/全选/已选计数。
  * 一个分组都不选 = 全部分组；多选时合并去重，同一个人只出现一行。 */
+var EXP = { q: "", sel: {} };
+function expFilteredGroups() {
+  var q = String(EXP.q || "").trim().toLowerCase();
+  return (CG.groups || []).filter(function (g) {
+    return !q || String(g.name || "").toLowerCase().indexOf(q) >= 0;
+  });
+}
+function expCheckedGids(){
+  return Object.keys(EXP.sel || {}).map(Number).filter(Boolean);
+}
+function expUpdateSel() {
+  var n = expCheckedGids().length;
+  if ($("expSelN")) $("expSelN").textContent = "已选 " + n + " 组" + (n ? "" : "（= 导出全部分组）");
+}
 function fillExportGroups(){
   var box = $("expGroupChips");
   if (!box) return;
-  /* 记住已勾选的分组 id，重渲染后保持（分组被删的自动丢弃） */
-  var prev = {};
-  Array.prototype.forEach.call(box.querySelectorAll("[data-expg]:checked"), function (c) {
-    prev[c.getAttribute("data-expg")] = 1;
+  var gs = CG.groups || [];
+  Object.keys(EXP.sel || {}).forEach(function (k) {
+    if (!gs.some(function (g) { return String(g.id) === String(k); })) delete EXP.sel[k];
   });
-  if (!(CG.groups || []).length) {
-    box.innerHTML = '<span class="sub">还没有分组。去上面的「分组」建一个。</span>';
-    return;
+  if (!gs.length) {
+    box.innerHTML = '<span class="sub">还没有分组。先到「分组」里建一个。</span>';
+    expUpdateSel(); return;
   }
-  box.innerHTML = (CG.groups || []).map(function (g) {
-    var on = !!prev[String(g.id)];
+  var list = expFilteredGroups();
+  if (!list.length) {
+    box.innerHTML = '<div class="sub">没有匹配「' + esc(EXP.q) + '」的分组</div>';
+    expUpdateSel(); return;
+  }
+  box.innerHTML = list.map(function (g) {
+    var on = !!EXP.sel[String(g.id)];
     return '<label class="gchip' + (on ? " on" : "") + '">' +
       '<input type="checkbox" data-expg="' + g.id + '"' + (on ? " checked" : "") + '>' +
       esc(g.name) + '<span class="sub">' + (g.members || 0) + '</span></label>';
   }).join("");
   Array.prototype.forEach.call(box.querySelectorAll("[data-expg]"), function (c) {
     c.onchange = function () {
+      var id = c.getAttribute("data-expg");
+      if (c.checked) EXP.sel[id] = 1; else delete EXP.sel[id];
       c.parentNode.classList.toggle("on", c.checked);
+      expUpdateSel();
     };
   });
+  expUpdateSel();
 }
-function expCheckedGids(){
-  return Array.prototype.map.call(
-    document.querySelectorAll("#expGroupChips [data-expg]:checked"),
-    function (c) { return Number(c.getAttribute("data-expg")); });
-}
+if ($("expSearch")) $("expSearch").oninput = function () { EXP.q = this.value || ""; fillExportGroups(); };
 if ($("expGroupClear")) $("expGroupClear").onclick = function () {
-  Array.prototype.forEach.call(document.querySelectorAll("#expGroupChips [data-expg]"), function (c) {
-    c.checked = false; c.parentNode.classList.remove("on");
-  });
-  toast("已清空选择（导出全部）", "ok");
+  EXP.sel = {}; fillExportGroups();
+  toast("已清空选择（= 导出全部分组）", "ok");
+};
+if ($("expGroupAll")) $("expGroupAll").onclick = function () {
+  expFilteredGroups().forEach(function (g) { EXP.sel[String(g.id)] = 1; });
+  fillExportGroups();
+  toast("已选 " + expCheckedGids().length + " 组", "ok");
 };
 $("doExportContacts").onclick = function(){
   var btn = this;
   var gids = expCheckedGids();
-  var gs = gids.length
-    ? (CG.groups || []).filter(function(g){ return gids.indexOf(Number(g.id)) >= 0; })
-    : (CG.groups || []);
-  if (!gs.length) { toast("还没有分组可导出", "err"); return; }
   btn.disabled = true;
-  Promise.all(gs.map(function(g){
-    return api("/api/admin/groups/" + g.id + "/members").then(function(r){
-      return { name: g.name, members: (r.data && r.data.members) || [] };
-    });
-  })).then(function(all){
-    btn.disabled = false;
+  api("/api/admin/contacts/matrix").then(function(r){
+    var d = r.data || {};
+    if (!d.ok) { btn.disabled = false; toast(d.error || "读取分组失败", "err"); return; }
+    var allGs = d.groups || [];
+    if (!allGs.length) { btn.disabled = false; toast("还没有分组可导出", "err"); return; }
+    var selSet = {};
+    gids.forEach(function (id) { selSet[String(id)] = 1; });
+    var cols = gids.length ? allGs.filter(function (g) { return selSet[String(g.id)]; }) : allGs;
+    if (!cols.length) { btn.disabled = false; toast("选中的分组不存在了，请重新选择", "err"); return; }
+    var colIds = cols.map(function (g) { return String(g.id); });
+    var colSet = {};
+    colIds.forEach(function (id) { colSet[id] = 1; });
+    var gName = {};
+    allGs.forEach(function (g) { gName[String(g.id)] = String(g.name || ""); });
     var byQq = {};
-    all.forEach(function(x){
-      x.members.forEach(function(m){
-        var qq = String(m.qq || "");
-        if (!qq) return;
-        if (!byQq[qq]) byQq[qq] = { qq: qq, note: m.note || "", groups: [] };
-        byQq[qq].groups.push(x.name);
-      });
+    (d.members || []).forEach(function (m) {
+      var qq = String(m.qq || ""); if (!qq) return;
+      if (!byQq[qq]) byQq[qq] = { qq: qq, groups: {}, gids: [] };
+      var gid = String(m.group_id);
+      if (!byQq[qq].groups[gid]) { byQq[qq].groups[gid] = 1; byQq[qq].gids.push(gid); }
     });
-    var list = Object.keys(byQq).map(function(k){ return byQq[k]; })
-      .sort(function(a, b){ return a.qq.localeCompare(b.qq); });
-    if (!list.length) { toast("选中的分组里没有人", "err"); return; }
+    /* 矩阵：每个 QQ 一行；列 = 选中的分组（未选=全部分组）；最后两列是组数 + 所有组名 */
+    var rowsData = Object.keys(byQq).map(function (k) { return byQq[k]; })
+      .filter(function (x) { return x.gids.some(function (gid) { return colSet[gid]; }); })
+      .sort(function (a, b) { return a.qq.localeCompare(b.qq); });
+    if (!rowsData.length) { btn.disabled = false; toast("选中的分组里没有人", "err"); return; }
     var cell = function (v) {
       var s = String(v == null ? "" : v);
       return /[",\\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
     };
-    var rows = [["QQ号", "备注", "所属分组"]];
-    list.forEach(function(x){ rows.push([x.qq, x.note, x.groups.join(" / ")]); });
-    var csv = "\\ufeff" + rows.map(function(r){ return r.map(cell).join(","); }).join("\\r\\n");
-    var d = new Date(), p = function (n) { return (n < 10 ? "0" : "") + n; };
-    /* 文件名：单选写分组名；多选写"分组A等N组"；不选写全部分组 */
+    var header = ["QQ号"].concat(cols.map(function (g) { return String(g.name || ""); }))
+      .concat(["加入组数", "所有加入的组名"]);
+    var rows = [header];
+    rowsData.forEach(function (x) {
+      /* 2026-12-26：指定了分组就只统计所选分组（与矩阵列一致）；不选=全部分组 */
+      var selNames = x.gids.filter(function (gid) { return colSet[gid]; })
+        .map(function (gid) { return gName[gid] || ""; }).filter(Boolean);
+      var line = [x.qq];
+      colIds.forEach(function (gid) { line.push(x.groups[gid] ? "√" : ""); });
+      line.push(selNames.length);
+      line.push(selNames.join(" / "));
+      rows.push(line);
+    });
+    var csv = "\\ufeff" + rows.map(function (r) { return r.map(cell).join(","); }).join("\\r\\n");
+    var d2 = new Date(), p = function (n) { return (n < 10 ? "0" : "") + n; };
     var label = !gids.length ? "全部分组"
-              : (gs.length === 1 ? (gs[0].name || "分组") : (gs[0].name || "分组") + "等" + gs.length + "组");
-    var name = "联系人_" + label + "_" + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + ".csv";
+              : (cols.length === 1 ? (cols[0].name || "分组") : (cols[0].name || "分组") + "等" + cols.length + "组");
+    var name = "联系人矩阵_" + label + "_" + d2.getFullYear() + p(d2.getMonth() + 1) + p(d2.getDate()) + ".csv";
     var a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
     a.download = name.replace(/[\\\\/:*?"<>|]/g, "_");
     document.body.appendChild(a); a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-    toast("已导出 " + list.length + " 人", "ok");
+    btn.disabled = false;
+    toast("已导出矩阵：" + rowsData.length + " 行 × " + cols.length + " 个分组列", "ok");
   }, function(){
     btn.disabled = false;
     toast("读取分组失败，稍后再试", "err");
   });
 };
 
-function loadMembers(){
-  if (!CG.gid) { $("memList").innerHTML = ""; $("grpNow").textContent = ""; return; }
-  var g = CG.groups.filter(function(x){ return x.id === CG.gid; })[0] || {};
-  $("grpNow").textContent = "· " + (g.name || "");
-  return api("/api/admin/groups/" + CG.gid + "/members").then(function(r){
-    CG.members = (r.data && r.data.members) || [];
-    if (!CG.members.length) {
-      $("memList").innerHTML = '<div class="empty">这个组还没有人。粘贴 QQ 后点「加入」。</div>';
-      return;
-    }
-    /* 多选模式必须列出全部人：只渲染 100 个却写"全选"，
-     * 会让运营以为封了 500 人、实际只封 100（审计 P0-D，不可逆数据错误）。 */
-    var shownMem = CG.sel ? CG.members : CG.members.slice(0, 100);
-    $("memList").innerHTML = shownMem.map(function(m){
-      var box = CG.sel
-        ? '<input type="checkbox" class="memck" data-ck="' + esc(m.qq) + '"' +
-          (CG.chosen[m.qq] ? " checked" : "") + '>'
-        : '';
-      return '<div class="rcrow">' + box +
-        '<div class="rcq"><b>' + esc(m.qq) + '</b>' +
-        (m.note ? '<span class="sub">' + esc(m.note) + '</span>' : '') + '</div>' +
-        '<button class="mini bad" data-mban="' + esc(m.qq) + '">拉黑</button>' +
-        '<button class="mini" data-mrm="' + esc(m.qq) + '">移出</button></div>';
-    }).join("") + (!CG.sel && CG.members.length > 100
-      ? '<div class="sub" style="margin-top:6px">共 ' + CG.members.length +
-        ' 人，这里只列前 100。点「多选」会显示全部，方便整组处理。</div>' : "");
-    Array.prototype.forEach.call(document.querySelectorAll("[data-mrm]"), function(x){
-      x.onclick = function(){
-        var qq = x.getAttribute("data-mrm");
-        if (!confirm("把 " + qq + " 从「" + (g.name || "") + "」移出？（不影响其它组）")) return;
-        api("/api/admin/groups/" + CG.gid + "/remove", { method: "POST", body: { qqs: [qq] } })
-          .then(function(){ loadGroups(); });
-      };
-    });
-    Array.prototype.forEach.call(document.querySelectorAll("[data-mban]"), function(x){
-      x.onclick = function(){
-        var qq = x.getAttribute("data-mban");
-        if (!confirm("拉黑 " + qq + "？\\n\\n会立刻禁止领取与下载，并从所有分组移出。\\n（领取码保留；成品要省空间可到黑名单卡里一键清理）")) return;
-        api("/api/admin/blocklist", { method: "POST", body: { qqs: [qq] } })
-          .then(function(r){
-            if (r.data.ok) { loadGroups(); loadBlocklist(); }
-            else alert(r.data.error || "拉黑失败");
-          });
-      };
-    });
-    Array.prototype.forEach.call(document.querySelectorAll(".memck"), function(x){
-      x.onchange = function(){
-        var qq = x.getAttribute("data-ck");
-        if (x.checked) CG.chosen[qq] = 1; else delete CG.chosen[qq];
-        syncMemSel();
-      };
-    });
-    syncMemSel();
+/* ---------------- 组成员（独立视图：搜索 / 多选 / 批量） ---------------- */
+function cgShowView() {
+  var mem = CG.view === "members";
+  if (mem && CT_TAB !== "groups") ctTab("groups");
+  if ($("ctGroupsView")) $("ctGroupsView").classList.toggle("hide", mem);
+  if ($("ctMembersView")) $("ctMembersView").classList.toggle("hide", !mem);
+}
+function cgOpenMembers(gid) {
+  CG.gid = gid; CG.view = "members"; CG.sel = false; CG.chosen = {}; CG.mq = "";
+  CG.members = [];                       // 关键：别把上一个组的成员先画出来再被覆盖
+  CG.memSeq = (CG.memSeq || 0) + 1;
+  if ($("memSearch")) $("memSearch").value = "";
+  if ($("memQQ")) $("memQQ").value = "";
+  if ($("doMemRemove")) $("doMemRemove").disabled = true;
+  if ($("doMemSel")) $("doMemSel").textContent = "多选";
+  if ($("memBatchBar")) $("memBatchBar").classList.add("hide");
+  var g0 = (CG.groups || []).filter(function (x) { return Number(x.id) === Number(gid); })[0] || {};
+  if ($("grpNow")) $("grpNow").textContent = "组成员 · " + (g0.name || "") +
+    "（" + (g0.members != null ? g0.members : "") + " 人）";
+  if ($("memList")) $("memList").innerHTML = '<div class="empty">加载中…</div>';
+  cgShowView();
+  loadMembers();
+}
+if ($("grpBack")) $("grpBack").onclick = function () {
+  CG.view = "list"; CG.sel = false; CG.chosen = {}; CG.mq = "";
+  CG.memSeq = (CG.memSeq || 0) + 1;
+  if ($("memSearch")) $("memSearch").value = "";
+  cgShowView();
+  loadGroups();
+};
+function memFiltered() {
+  var q = String(CG.mq || "").trim().toLowerCase();
+  return (CG.members || []).filter(function (m) {
+    return !q || String(m.qq).toLowerCase().indexOf(q) >= 0 ||
+      String(m.note || "").toLowerCase().indexOf(q) >= 0;
   });
 }
+function renderMemList() {
+  var box = $("memList"); if (!box) return;
+  var g = (CG.groups || []).filter(function (x) { return Number(x.id) === Number(CG.gid); })[0] || {};
+  if ($("grpNow")) $("grpNow").textContent = "组成员 · " + (g.name || "") + "（" + (CG.members || []).length + " 人）";
+  if (!(CG.members || []).length) {
+    box.innerHTML = '<div class="empty">这个组还没有人。粘贴 QQ 后点「加入」。</div>';
+    syncMemSel();
+    return;
+  }
+  var all = memFiltered();
+  var list = (!CG.sel && !CG.mq && all.length > 100) ? all.slice(0, 100) : all;
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">没有匹配「' + esc(CG.mq) + '」的成员</div>';
+    syncMemSel();
+    return;
+  }
+  /* 多选模式 / 搜索时必须列出全部匹配；普通模式超过 100 只列前 100，避免超长页面 */
+  box.innerHTML = list.map(function(m){
+    var ck = CG.sel
+      ? '<input type="checkbox" class="memck" data-ck="' + esc(m.qq) + '"' + (CG.chosen[m.qq] ? " checked" : "") + '>'
+      : '';
+    return '<div class="rcrow">' + ck +
+      '<div class="rcq"><b>' + esc(m.qq) + '</b>' +
+      (m.note ? '<span class="sub">' + esc(m.note) + '</span>' : '') + '</div>' +
+      '<button class="mini bad" data-mban="' + esc(m.qq) + '">拉黑</button>' +
+      '<button class="mini" data-mrm="' + esc(m.qq) + '">移出</button></div>';
+  }).join("") + ((!CG.sel && !CG.mq && (CG.members || []).length > 100)
+    ? '<div class="sub" style="margin-top:6px">共 ' + CG.members.length + ' 人，这里只列前 100。点「多选」或搜索可以看到全部。</div>' : "");
+  Array.prototype.forEach.call(box.querySelectorAll("[data-mrm]"), function(x){
+    x.onclick = function(){
+      var qq = x.getAttribute("data-mrm");
+      if (!confirm("把 " + qq + " 从「" + (g.name || "") + "」移出？（不影响其它组）")) return;
+      api("/api/admin/groups/" + CG.gid + "/remove", { method: "POST", body: { qqs: [qq] } })
+        .then(function(){ loadGroups(); });
+    };
+  });
+  Array.prototype.forEach.call(box.querySelectorAll("[data-mban]"), function(x){
+    x.onclick = function(){
+      var qq = x.getAttribute("data-mban");
+      if (!confirm("拉黑 " + qq + "？\\n\\n会立刻禁止领取与下载，并从所有分组移出。\\n（领取码保留；成品要省空间可到黑名单一键清理）")) return;
+      api("/api/admin/blocklist", { method: "POST", body: { qqs: [qq] } })
+        .then(function(r){
+          if (r.data.ok) { loadGroups(); loadBlocklist(); }
+          else alert(r.data.error || "拉黑失败");
+        });
+    };
+  });
+  Array.prototype.forEach.call(box.querySelectorAll(".memck"), function(x){
+    x.onchange = function(){
+      var qq = x.getAttribute("data-ck");
+      if (x.checked) CG.chosen[qq] = 1; else delete CG.chosen[qq];
+      syncMemSel();
+    };
+  });
+  syncMemSel();
+}
+function loadMembers(){
+  if (!CG.gid) { if ($("memList")) $("memList").innerHTML = ""; return; }
+  var seq = ++CG.memSeq, gid = CG.gid;
+  return api("/api/admin/groups/" + gid + "/members").then(function(r){
+    if (seq !== CG.memSeq || Number(gid) !== Number(CG.gid)) return;   // 过期响应丢掉
+    CG.members = (r.data && r.data.members) || [];
+    renderMemList();
+  });
+}
+if ($("memSearch")) $("memSearch").oninput = function () { CG.mq = this.value || ""; renderMemList(); };
+if ($("memQQ")) $("memQQ").addEventListener("input", function () {
+  if ($("doMemRemove")) $("doMemRemove").disabled = !String(this.value || "").trim();
+});
 
 $("doGrpAdd").onclick = function(){
   var name = ($("grpName").value || "").trim();
   if (!name) { alert("先填分组名"); return; }
   api("/api/admin/groups", { method: "POST", body: { name: name } }).then(function(r){
-    if (r.data.ok) { $("grpName").value = ""; CG.gid = Number(r.data.id) || CG.gid; loadGroups(); }
-    else alert(r.data.error || "新建失败");
+    if (r.data.ok) {
+      $("grpName").value = "";
+      CG.gid = Number(r.data.id) || CG.gid;
+      loadGroups();
+    } else alert(r.data.error || "新建失败");
   });
 };
 
@@ -4004,6 +5277,7 @@ $("doMemAdd").onclick = function(){
       var d = r.data || {};
       if (!d.ok) { alert(d.error || "加入失败"); return; }
       $("memQQ").value = "";
+      if ($("doMemRemove")) $("doMemRemove").disabled = true;
       loadGroups();
       var already = d.already || [];
       if (!already.length) { toast("已加入 " + d.added + " 人", "ok"); return; }
@@ -4029,7 +5303,7 @@ $("doMemAdd").onclick = function(){
                   body: { qq: q, reason: "运营在分组页拉黑" } });
               }));
             }).then(function () {
-              toast("已移出并拉黑 " + already.length + " 人", "ok"); loadGroups();
+              toast("已移出并拉黑 " + already.length + " 人", "ok"); loadGroups(); loadBlocklist();
             });
           } },
       ]);
@@ -4039,10 +5313,16 @@ $("doMemAdd").onclick = function(){
 $("doMemRemove").onclick = function(){
   if (!CG.gid) return;
   var qqs = parseQQ($("memQQ").value);
-  if (!qqs.length) { alert("输入框里没有 QQ"); return; }
-  if (!confirm("把输入框里的 " + qqs.length + " 人从当前分组移出？（不影响其它组）")) return;
+  if (!qqs.length) { toast("输入框里没有合法 QQ", "err"); return; }
+  var g = (CG.groups || []).filter(function (x) { return Number(x.id) === Number(CG.gid); })[0] || {};
+  if (!confirm("把输入框里的 " + qqs.length + " 人从本分组「" + (g.name || "") + "」移出？\\n\\n仅作用于当前分组：不拉黑、不影响其它分组，也不删领取码。")) return;
   api("/api/admin/groups/" + CG.gid + "/remove", { method: "POST", body: { qqs: qqs } })
-    .then(function(){ $("memQQ").value = ""; loadGroups(); });
+    .then(function(){
+      $("memQQ").value = "";
+      if ($("doMemRemove")) $("doMemRemove").disabled = true;
+      loadGroups();
+      toast("已从本组移出 " + qqs.length + " 人", "ok");
+    });
 };
 
 $("memFile").onchange = function(){
@@ -4058,7 +5338,8 @@ $("memFile").onchange = function(){
     if (r.bad.length) msg += "，忽略 " + r.bad.length + " 行";
     if (r.suspect.length) msg += "\\n\\n⚠ " + r.suspect.length + " 个是 11 位且以 1 开头，可能是手机号";
     /* 这里不是点击来源（FileReader 回调），不能用 confirm 兼容层，显式开确认框 */
-    uiAsk({ html: msg, title: "导入到「" + (CG.groups.filter(function(g){ return g.id === CG.gid; })[0] || {}).name + "」" }, function(){
+    var g = (CG.groups || []).filter(function (x) { return Number(x.id) === Number(CG.gid); })[0] || {};
+    uiAsk({ html: msg, title: "导入到「" + (g.name || "") + "」" }, function(){
       var gid = CG.gid;
       api("/api/admin/groups/" + gid + "/members", { method: "POST", body: { qqs: r.ok } })
         .then(function(res){
@@ -4077,25 +5358,26 @@ $("doMemSel").onclick = function(){
   $("doMemSel").textContent = CG.sel ? "取消多选" : "多选";
   $("memBatchBar").classList.toggle("hide", !CG.sel);
   $("memAll").checked = false;
-  loadMembers();
+  renderMemList();
 };
 $("memAll").onchange = function(){
   var on = this.checked;
-  CG.chosen = {};
-  /* 勾"全选"= 选中这个组的**全部**成员，不是只勾页面上看得见的那几个。
-   * 多选模式下列表已展开全部，两者才对得上。 */
-  if (on) (CG.members || []).forEach(function (m) { CG.chosen[m.qq] = 1; });
-  Array.prototype.forEach.call(document.querySelectorAll(".memck"), function(x){
-    x.checked = on;
-  });
+  /* 全选 = 当前搜索/显示里的全部成员（搜索时不要把看不见的人也选上） */
+  memFiltered().forEach(function (m) { if (on) CG.chosen[m.qq] = 1; else delete CG.chosen[m.qq]; });
+  Array.prototype.forEach.call(document.querySelectorAll(".memck"), function(x){ x.checked = on; });
   syncMemSel();
 };
 function syncMemSel(){
+  var shown = memFiltered();
   var n = Object.keys(CG.chosen || {}).length, total = (CG.members || []).length;
   var t = $("memSelN"); if (t) t.textContent = "已选 " + n + " / " + total + " 人";
-  var at = $("memAllTxt"); if (at) at.textContent = "全选（" + total + " 人）";
+  var at = $("memAllTxt"); if (at) at.textContent = "全选（当前显示 " + shown.length + " 人）";
   var all = $("memAll");
-  if (all) { all.checked = !!(total && n === total); all.indeterminate = !!(n && n < total); }
+  if (all) {
+    var sc = shown.filter(function (m) { return CG.chosen[m.qq]; }).length;
+    all.checked = !!(shown.length && sc === shown.length);
+    all.indeterminate = !!(sc && sc < shown.length);
+  }
 }
 function chosenQqs(){ return Object.keys(CG.chosen || {}); }
 $("doMemBatchRemove").onclick = function(){
@@ -4111,7 +5393,7 @@ $("doMemBatchBan").onclick = function(){
 };
 function qqqs_ok(qqs){
   if (!qqs.length) { alert("先勾选人"); return false; }
-  if (!confirm("拉黑所选 " + qqs.length + " 人？\\n\\n他们会立刻失去领取与下载资格，并从所有分组移出。\\n（领取码保留；成品要省空间可到黑名单卡里一键清理）")) return false;
+  if (!confirm("拉黑所选 " + qqs.length + " 人？\\n\\n他们会立刻失去领取与下载资格，并从所有分组移出。\\n（领取码保留；成品要省空间可到黑名单一键清理）")) return false;
   api("/api/admin/blocklist", { method: "POST", body: { qqs: qqs } })
     .then(function(r){
       if (r.data.ok) {
@@ -4137,14 +5419,32 @@ $("doMemFromCodes").onclick = function(){
   });
 };
 
+var LK_F = "all";
+if ($("lkFilter")) $("lkFilter").onclick = function (e) {
+  var b = e.target && e.target.closest ? e.target.closest("button[data-lf]") : null;
+  if (!b) return;
+  LK_F = b.getAttribute("data-lf") || "all";
+  Array.prototype.forEach.call(this.querySelectorAll("button[data-lf]"), function (x) {
+    x.classList.toggle("on", x === b);
+  });
+  loadLinks();
+};
 function loadLinks(){
   /* 2026-12-19：网盘备用链接计数也顺带刷新（分享页分两个标签页） */
   if (typeof loadNetdiskShares === "function") { try { loadNetdiskShares(); } catch (_) {} }
   return api("/api/admin/booklinks").then(function(r){
-    var list = (r.data && r.data.links) || [];
-    $("lkCount").textContent = list.length;
+    var all = (r.data && r.data.links) || [];
+    var list = all.filter(function (x) {
+      var dead = x.revoked || x.expired;
+      if (LK_F === "live") return !dead;
+      if (LK_F === "dead") return dead;
+      return true;
+    });
+    $("lkCount").textContent = list.length === all.length ? list.length : (list.length + " / " + all.length);
     if (!list.length) {
-      $("lkList").innerHTML = '<div class="empty">还没有分享链接。去「发码中心 → ④ 交付与状态」点「生成分享链接」。</div>';
+      $("lkList").innerHTML = '<div class="empty">' + (all.length
+        ? "当前筛选下没有链接（共 " + all.length + " 条）"
+        : '还没有分享链接。去「发码中心 → ④ 交付与状态」点「生成分享链接」。') + '</div>';
       if ($("lkBar")) $("lkBar").classList.add("hide");
       if ($("lkResetOut")) $("lkResetOut").innerHTML = "";
       return;
@@ -4405,77 +5705,206 @@ function loadBookPage(){
     renderBookPage();
   });
 }
+function custShort(v) {
+  /* 2026-12-26：定制项主行短标签（手机版 / Kindle / EPUB / PDF…） */
+  var raw = String((v && (v.label || v.filename)) || "").replace(/[.]epub$/i, "").trim();
+  if (/kindle/i.test(raw)) return "Kindle";
+  if (raw.indexOf("手机") >= 0 || raw.indexOf("移动") >= 0 || /phone/i.test(raw)) return "手机版";
+  if (/epub/i.test(raw)) return "EPUB";
+  if (/pdf/i.test(raw)) return "PDF";
+  return "手机版";
+}
 function renderBookPage(){
   var box = $("bookList");
   if (!box) return;
+  try { bkArcSync(); } catch (_) { /* 忽略 */ }
   var bs = S.books || [];
   if (!bs.length) {
     box.innerHTML = '<div class="empty">还没有书，先在上面创建一本</div>';
     return;
   }
+  /* 一行普通版本：文件名可截断 + 当前/历史标签 + 行尾操作 */
+  function verRow(v, isCustom){
+    var cur = !!v.is_current;
+    if (isCustom) {
+      var shortN = custShort(v);
+      var fullL = String(v.label || "").trim();
+      var fn = String(v.filename || "").trim();
+      var subParts = [];
+      if (fullL && fullL !== shortN) subParts.push(fullL);
+      if (fn && fn !== fullL && fn.replace(/[.]epub$/i, "") !== shortN) subParts.push(fn);
+      var subTxt = subParts.join(" · ");
+      return '<div class="ver vcust' + (cur ? '' : ' old') + '">' +
+        '<div class="ver-main">' +
+          '<span class="vtag">' + esc(shortN) + '</span>' +
+          '<span class="tag ' + (cur ? 'on' : 'off') + '">' + (cur ? '生效中' : '历史') + '</span>' +
+          '<span class="sub ver-size">' + fmtSize(v.size) + '</span>' +
+          '<span class="ver-ops">' +
+            (!cur ? '<button class="lnk" data-vrestore="' + v.id + '" data-vkind="custom" title="恢复为生效中的定制版">恢复生效</button>' : '') +
+            '<button class="lnk" data-rn="' + v.id + '" data-lb="' + esc(v.label || '') + '">改名</button>' +
+            '<button class="lnk bad" data-vdel="' + v.id + '" data-vlb="' + esc(verName(v)) + '">删除</button>' +
+          '</span>' +
+        '</div>' +
+        (subTxt ? '<div class="ver-sub"><span class="sub ver-subtx" title="' + esc(subTxt) + '">' + esc(subTxt) + '</span>' +
+          (subTxt.length > 18 ? '<details class="vmore"><summary>详情</summary><div class="vfull">' +
+            esc(subParts.join("\\n")) + '</div></details>' : '') + '</div>' : '') +
+      '</div>';
+    }
+    return '<div class="ver vnorm">' +
+      '<div class="ver-main">' +
+        '<span class="ver-nm" title="' + esc(verName(v)) + '">' + esc(verName(v)) + '</span>' +
+        '<span class="tag ' + (cur ? 'on' : 'off') + '">' + (cur ? '当前' : '历史') + '</span>' +
+      '</div>' +
+      '<span class="ver-ops">' +
+        '<span class="sub ver-size">' + fmtSize(v.size) + '</span>' +
+        '<button class="lnk" data-rn="' + v.id + '" data-lb="' + esc(v.label || '') + '">改名</button>' +
+        (!cur ? '<button class="lnk" data-vrestore="' + v.id + '" data-vkind="normal">恢复为当前</button>' : '') +
+        '<button class="lnk bad" data-vdel="' + v.id + '" data-vlb="' + esc(verName(v)) + '">删除</button>' +
+      '</span></div>';
+  }
   box.innerHTML = bs.map(function(b){
     var vs = b.versions || [];
-    /* 2026-12-26：普通母本版本 vs 定制版（C）分开显示；定制版不参与普通打标/领取/缺口 */
+    var am = String(b.archive_mode || "inherit");
+    var ad = (b.archive_n_days == null || b.archive_n_days === "") ? "" : String(b.archive_n_days);
+    var arcRow = '<div class="row bk-arc" style="flex-wrap:wrap;gap:6px;padding:6px 0">' +
+      '<span class="sub">归档</span>' +
+      '<select data-bkmode="' + b.id + '" style="height:30px;width:auto;font-size:12px;padding:0 6px">' +
+        '<option value="inherit"' + (am === "inherit" ? " selected" : "") + '>跟随全局</option>' +
+        '<option value="off"' + (am === "off" ? " selected" : "") + '>单独关闭归档</option>' +
+        '<option value="custom"' + (am === "custom" ? " selected" : "") + '>自定义天数</option>' +
+      '</select>' +
+      '<input data-bkdays="' + b.id + '" type="number" min="1" max="365" value="' + esc(ad || "") + '" placeholder="N"' +
+        ' style="height:30px;width:62px;font-size:12px" ' + (am === "custom" ? "" : "disabled") + '>' +
+      '<span class="sub">天</span>' +
+      '<button class="lnk" data-bksave="' + b.id + '">保存归档策略</button>' +
+      '<button class="lnk" data-bkarch="' + b.id + '">立即归档</button>' +
+    '</div>';
+    /* 2026-12-26：普通母本版本 vs 定制版（C）分开显示；多格式只按普通版本计 */
     var norm = vs.filter(function(v){ return String(v.kind || 'revision') !== 'custom'; });
     var cust = vs.filter(function(v){ return String(v.kind || 'revision') === 'custom'; });
-    function verRow(v, isCustom){
-      var cur = !!v.is_current;
-      var tag = isCustom ? (cur ? '定制·生效中' : '定制·历史（不参与发放）') : (cur ? '当前' : '历史·仅溯源');
-      return '<div class="ver" style="flex-wrap:wrap;gap:4px 8px">' +
-        '<span><b>' + esc(verName(v)) + '</b>' +
-          (isCustom ? ' <span class="tag on" style="font-size:10px">定制</span>' : '') + '</span>' +
-        '<span class="sub" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-          fmtSize(v.size) + ' · ' + tag +
-          ' <button class="lnk" data-rn="' + v.id + '" data-lb="' + esc(v.label || '') + '">改名</button>' +
-          (!cur ? ' <button class="lnk" data-vrestore="' + v.id + '" data-vkind="' + (isCustom ? 'custom' : 'normal') + '">恢复为当前</button>' : '') +
-          ' <button class="lnk" data-vdel="' + v.id + '" data-vlb="' + esc(verName(v)) + '" style="color:var(--bad)">删除</button>' +
-        '</span></div>';
-    }
     var curVers = norm.filter(function(v){ return v.is_current; });
     var oldVers = norm.filter(function(v){ return !v.is_current; });
     var verHtml = norm.length ? curVers.map(function(v){ return verRow(v, false); }).join("") :
       '<div class="sub" style="padding:6px 0">' + (cust.length ? '还没有普通母本' : '还没有上传母本') + '</div>';
     if (oldVers.length) {
       var bid = Number(b.id), opened = !!S.openOld[bid];
-      verHtml += '<button class="lnk oldtog" data-oldtog="' + bid + '" data-oldn="' + oldVers.length + '">' +
-        (opened ? '收起历史版本' : '展开历史版本（' + oldVers.length + '）') + '</button>' +
+      verHtml += '<div class="accbox">' +
+        '<button type="button" class="acc' + (opened ? ' open' : '') + '" data-oldtog="' + bid + '" data-oldn="' + oldVers.length + '" aria-expanded="' + (opened ? 'true' : 'false') + '">' +
+          '<span class="acc-t">历史版本（' + oldVers.length + '）</span>' +
+          '<span class="acc-s">仅溯源，不参与发放</span>' +
+          '<span class="acc-ar">▾</span>' +
+        '</button>' +
         '<div class="oldvers"' + (opened ? '' : ' style="display:none"') + '>' +
-        oldVers.map(function(v){ return verRow(v, false); }).join("") + '</div>';
+          oldVers.map(function(v){ return verRow(v, false); }).join("") + '</div></div>';
     }
-    var custHtml = cust.length ? cust.map(function(v){ return verRow(v, true); }).join("") :
-      '<div class="sub" style="padding:3px 0">还没有定制书（定制版只在按人发书→发网盘发放，不进领取页）</div>';
+    /* 2026-12-26：定制书整行手风琴；默认收起；多于 3 个先显示前 3，展开全部后限高滚动 */
+    var custHtml;
+    if (cust.length) {
+      var cbid = Number(b.id), copen = !!S.openCust[cbid];
+      var cAll = !!(S.custAll && S.custAll[cbid]);
+      custHtml = '<div class="accbox">' +
+        '<button type="button" class="acc' + (copen ? ' open' : '') + '" data-custtog="' + cbid + '" data-custn="' + cust.length + '" aria-expanded="' + (copen ? 'true' : 'false') + '">' +
+          '<span class="acc-t">定制书（' + cust.length + '）</span>' +
+          '<span class="acc-s">按人发书 · 发网盘</span>' +
+          '<span class="acc-ar">▾</span>' +
+        '</button>' +
+        '<div class="oldvers cust-list' + (cAll ? ' all' : '') + '"' + (copen ? '' : ' style="display:none"') + '>' +
+          cust.map(function(v){ return verRow(v, true); }).join("") +
+          (cust.length > 3 ? '<button type="button" class="lnk cust-more' + (cAll ? ' hide' : '') + '" data-custmore="' + cbid + '">展开全部（' + cust.length + '）</button>' : '') +
+        '</div></div>';
+    } else {
+      custHtml = '<div class="sub" style="padding:8px 0 2px;color:#aaa">暂无定制书（仅按人发书 → 发网盘时使用）</div>';
+    }
     return '<div class="card">' +
       '<div class="bk-h">' +
-        /* 2026-12-11：无空格英文长词（如书名单词拼接）会撑破卡片，强制换行 */
-        '<div style="min-width:0;overflow-wrap:anywhere;word-break:break-word"><b>' + esc(b.title) + '</b>' +
-          '<div class="sub">' + fmtSize(b.size) + ' · ' + vs.length + ' 个版本' +
-          (cust.length ? ('（含定制 ' + cust.length + '）') : '') + ' · ' +
-          (b.code_count || 0) + ' 个码</div></div>' +
-        '<div style="display:flex;gap:6px;flex:0 0 auto">' +
-        '<span class="tag mode">' + (b.mode === 'multi' ? '多格式' : '单版本') + '</span>' +
-        '<span class="tag ' + (b.live ? 'on' : 'off') + '">' + (b.live ? '开放中' : '已关闭') + '</span></div>' +
+        '<div style="min-width:0;overflow-wrap:anywhere"><b>' + esc(b.title) + '</b>' +
+          '<div class="sub">' + fmtSize(b.size) + ' · ' + norm.length + ' 个普通版本' +
+          (cust.length ? (' · 定制 ' + cust.length) : '') + ' · ' + (b.code_count || 0) + ' 个码</div></div>' +
+        '<div class="bk-tags" style="display:flex;gap:5px;flex:0 0 auto;flex-wrap:nowrap">' +
+          '<span class="tag mode">' + (norm.length > 1 ? '多格式' : '单版本') + '</span>' +
+          '<span class="tag ' + (b.live ? 'on' : 'off') + '">' + (b.live ? '开放中' : '已关闭') + '</span>' +
+        '</div>' +
       '</div>' +
-      '<div class="verlist">' + verHtml +
-        '<div class="sub" style="margin-top:10px;font-weight:600">定制书</div>' + custHtml +
-      '</div>' +
-      '<div class="row" style="margin-top:10px">' +
-        '<button class="btn sm ghost" data-up="' + b.id + '">上传新版本</button>' +
-        '<button class="btn sm ghost" data-up-custom="' + b.id + '">上传定制书</button>' +
-        '<button class="btn sm ghost" data-blink="' + b.id + '">生成短链</button>' +
+      arcRow +
+      '<div class="verlist">' + verHtml + custHtml + '</div>' +
+      '<div class="bk-act">' +
+        '<button class="btn sm" data-blink="' + b.id + '">生成短链</button>' +
         '<button class="btn sm ghost" data-share="' + b.id + '">分享设置</button>' +
-        '<button class="btn sm ghost" data-del="' + b.id + '" style="color:var(--bad)">删除</button>' +
+        '<details class="dots bk-more"><summary>＋上传 ▾</summary><div class="dotmenu">' +
+          '<button type="button" data-up="' + b.id + '">上传新版本</button>' +
+          '<button type="button" data-up-custom="' + b.id + '">上传定制书</button>' +
+        '</div></details>' +
+        '<button class="lnk bad bk-del" data-del="' + b.id + '">删除</button>' +
       '</div></div>';
   }).join("");
 
   Array.prototype.forEach.call(document.querySelectorAll("[data-oldtog]"), function(x){
     x.onclick = function(){
       var bid = Number(x.getAttribute("data-oldtog"));
-      var n = x.getAttribute("data-oldn") || "0";
       var wrap = x.parentNode.querySelector(".oldvers");
       var opened = !S.openOld[bid];
       S.openOld[bid] = opened;
       if (wrap) wrap.style.display = opened ? "" : "none";
-      x.textContent = opened ? "收起历史版本" : "展开历史版本（" + n + "）";
+      x.classList.toggle("open", opened);
+      x.setAttribute("aria-expanded", opened ? "true" : "false");
+    };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-custtog]"), function(x){
+    x.onclick = function(){
+      var bid = Number(x.getAttribute("data-custtog"));
+      var wrap = x.parentNode.querySelector(".oldvers");
+      var opened = !S.openCust[bid];
+      S.openCust[bid] = opened;
+      if (wrap) wrap.style.display = opened ? "" : "none";
+      x.classList.toggle("open", opened);
+      x.setAttribute("aria-expanded", opened ? "true" : "false");
+    };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-custmore]"), function(x){
+    x.onclick = function(){
+      var bid = Number(x.getAttribute("data-custmore"));
+      if (!S.custAll) S.custAll = {};
+      S.custAll[bid] = 1;
+      var list = x.parentNode;
+      if (list) list.classList.add("all");
+      x.classList.add("hide");
+    };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-bkmode]"), function(x){
+    x.onchange = function(){
+      var bid = x.getAttribute("data-bkmode");
+      var inp = document.querySelector('[data-bkdays="' + bid + '"]');
+      if (inp) inp.disabled = x.value !== "custom";
+    };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-bksave]"), function(x){
+    x.onclick = function(){
+      var bid = Number(x.getAttribute("data-bksave"));
+      var sel = document.querySelector('[data-bkmode="' + bid + '"]');
+      var inp = document.querySelector('[data-bkdays="' + bid + '"]');
+      var mode = sel ? sel.value : "inherit";
+      var days = inp ? Number(inp.value) : 0;
+      if (mode === "custom" && !(days >= 1 && days <= 365)) { toast("自定义天数需在 1–365 之间", "err"); return; }
+      x.disabled = true;
+      api("/api/admin/archive/book", { method: "POST", body: { book_id: bid, archive_mode: mode, archive_n_days: mode === "custom" ? days : null } })
+        .then(function(r){
+          x.disabled = false;
+          if (!r.data.ok) { toast(r.data.error || "保存失败", "err"); return; }
+          toast("归档策略已保存", "ok");
+          loadBookPage();
+        }, function(){ x.disabled = false; toast("网络异常", "err"); });
+    };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-bkarch]"), function(x){
+    x.onclick = function(){
+      var bid = Number(x.getAttribute("data-bkarch"));
+      var b = (S.books || []).filter(function(z){ return Number(z.id) === bid; })[0] || {};
+      uiAsk({ title: "立即归档", html: "把《" + esc(b.title || ("#" + bid)) + "》当前可归档的成品立即上传到 B2？<br><br>会先上传并校验，成功后才删除 R2 对象；失败保留 R2 可重试。后台任务可能需要几分钟。", ok: "立即归档", danger: false }, function(){
+        api("/api/admin/archive/run", { method: "POST", body: { book_ids: [bid] } }).then(function(r){
+          if (!r.data.ok) { toast(r.data.error || "触发失败", "err"); return; }
+          toast("已触发归档任务，稍后刷新查看进度", "ok");
+        });
+      });
     };
   });
   Array.prototype.forEach.call(document.querySelectorAll("[data-blink]"), function(x){
@@ -4541,7 +5970,7 @@ function renderBookPage(){
     x.onclick = function(){
       var vid = Number(x.getAttribute("data-vdel"));
       var lb = x.getAttribute("data-vlb") || ("版本 " + vid);
-      if (!confirm("删除母本版本「" + lb + "」？\\n\\n会同时删掉 R2 里的这份母本；已有成品或水印记录的版本不能删。")) return;
+      if (!confirm("删除「" + lb + "」？\\n\\n会同时删掉 R2 里的这份母本；已有成品或水印记录的版本不能删。")) return;
       api("/api/admin/versions/" + vid, { method: "DELETE" })
         .then(function(r){
           var d = r.data || {};
@@ -4878,6 +6307,324 @@ function loadSysInfo(){
   });
 }
 
+/* ---------- 2026-12-30：冷归档 / 重生成 / 存储与流量（阶段 1） ---------- */
+function bkArcSync() {
+  var c = S.archCfg || {};
+  if ($("bkArcOn")) $("bkArcOn").checked = c.archive_enabled !== false;
+  if ($("bkArcDays")) $("bkArcDays").value = c.archive_n_days || 7;
+}
+if ($("bkArcSave")) $("bkArcSave").onclick = function () {
+  var btn = this;
+  btn.disabled = true;
+  api("/api/admin/archive/settings", { method: "POST", body: {
+    archive_enabled: $("bkArcOn") ? $("bkArcOn").checked : true,
+    archive_n_days: Number($("bkArcDays") ? $("bkArcDays").value : 7) || 7,
+  } }).then(function (r) {
+    btn.disabled = false;
+    if (!r.data.ok) { toast(r.data.error || "保存失败", "err"); return; }
+    S.archCfg = r.data.cfg || S.archCfg;
+    bkArcSync(); toast("全局归档设置已保存", "ok");
+  }, function () { btn.disabled = false; toast("网络异常", "err"); });
+};
+function stBytes(n) {
+  n = Number(n || 0);
+  if (n >= 1000000000) return (n / 1000000000).toFixed(2) + " GB";
+  if (n >= 1000000) return (n / 1000000).toFixed(1) + " MB";
+  if (n >= 1000) return (n / 1000).toFixed(0) + " KB";
+  return n + " B";
+}
+function loadStorage() {
+  var box = $("storageBody");
+  if (!box) return;
+  box.textContent = "读取中…";
+  api("/api/admin/storage").then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { box.innerHTML = '<span class="bad">' + esc(d.error || "读取失败") + '</span>'; return; }
+    var r2 = d.r2 || {}, b2 = d.b2 || {}, t = d.traffic || {}, pre = r2.prefixes || {};
+    var h = '<div><b>R2</b>：' + stBytes(r2.used_bytes) + " / " + stBytes(r2.limit_bytes) +
+      "（" + (r2.objects || 0) + " 个对象，免费额度 10 GB）</div>";
+    h += '<div class="sub" style="margin-top:2px">前缀：' +
+      ["books/", "out/", "covers/", "backups/"].map(function (k) {
+        return k + " " + ((pre[k] && pre[k].n) || 0) + " 个 / " + stBytes(pre[k] && pre[k].bytes);
+      }).join(" · ") + '</div>';
+    h += '<div style="margin-top:8px"><b>B2</b>：' +
+      (b2.ready ? ("已连接 " + esc(b2.bucket || "") + "（" + esc(b2.region || "") + "）") : '<span class="bad">未配置</span>') +
+      '；已归档估算 <b>' + stBytes(b2.archived_bytes) + '</b> / 10 GB</div>';
+    var st = b2.states || {};
+    h += '<div class="sub" style="margin-top:2px">归档状态：' +
+      ["pending", "r2_deleted", "purged", "failed"].map(function (k) {
+        return k + " " + ((st[k] && st[k].n) || 0) + " 个 / " + stBytes(st[k] && st[k].bytes);
+      }).join(" · ") + '</div>';
+    h += '<div class="sub" style="margin-top:2px">' + esc(b2.note || "") +
+      (b2.last_at ? ("；最近记账 " + esc(sysUtcTime(b2.last_at))) : "") + '</div>';
+    if (t && t.ok) {
+      h += '<div style="margin-top:8px"><b>R2 近 ' + (t.days || 7) + ' 天</b>：出站 ' + stBytes(t.bytesDownload) +
+        ' · 入站 ' + stBytes(t.bytesUpload) + ' · 请求 ' + (t.requests || 0) + '</div>' +
+        '<div class="sub">' + esc(t.note || "") + '</div>';
+    } else {
+      h += '<div class="sub" style="margin-top:6px">R2 流量趋势暂不可用：' + esc((t && t.error) || "未配置 CF Analytics") + '</div>';
+    }
+    h += '<div class="sub" style="margin-top:6px">重生成：' + ((d.regen && d.regen.enabled) ? "开启" : "关闭") +
+      ' · 每书每日 ' + ((d.regen && d.regen.daily) || 1) + ' 次 · 码有效 ' + ((d.regen && d.regen.hours) || 24) +
+      ' 小时 · 近 24h 任务 ' + ((d.regen && d.regen.tasks_24h) || 0) + ' 个</div>';
+    box.innerHTML = h;
+    if ($("stAt")) $("stAt").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  }, function () { box.innerHTML = '<span class="bad">读取失败，稍后再试</span>'; });
+}
+if ($("stRefresh")) $("stRefresh").onclick = function () { loadStorage(); };
+
+var ARCH_STATE_LABEL = { pending: "待上传", uploaded: "已上传", verified: "已校验", r2_deleted: "已归档", purged: "已清理", failed: "失败" };
+var REGEN_STATE_LABEL = { queued: "排队中", running: "生成中", done: "已完成", failed: "失败", canceled: "已取消" };
+function archiveRunOut(txt, bad) {
+  var el = $("arRunOut"); if (!el) return;
+  el.className = bad ? "bad" : "sub"; el.textContent = txt || "";
+}
+function renderArchive(d) {
+  var c = d.cfg || {};
+  if ($("arEnabled")) $("arEnabled").checked = c.archive_enabled !== false;
+  if ($("arDays")) $("arDays").value = c.archive_n_days || 7;
+  if ($("arRegen")) $("arRegen").checked = c.regen_enabled !== false;
+  if ($("arRegenDaily")) $("arRegenDaily").value = c.regen_daily_per_book || 1;
+  if ($("arRegenHours")) $("arRegenHours").value = c.regen_code_hours || 24;
+  if ($("arSaveOut")) $("arSaveOut").textContent = "B2：" + (d.b2_ready ? "已配置" : "未配置") +
+    " · 归档已用 " + stBytes(c.b2_usage_bytes) + " / 10 GB";
+  var st = d.stats || {};
+  var sum = ["pending", "r2_deleted", "purged", "failed"].map(function (k) {
+    return ARCH_STATE_LABEL[k] + " " + ((st[k] && st[k].n) || 0);
+  }).join(" · ");
+  if ($("arB2")) {
+    $("arB2").innerHTML = "<b>R2 账单</b>：已归档到 B2 的成品 " + stBytes(d.archived_bytes || 0) +
+      "；B2 估算已用 <b>" + stBytes(c.b2_usage_bytes) + "</b> / 10 GB" +
+      "<br>软上限 " + stBytes(c.b2_soft_limit_bytes) + "（触发滚动清理） · 硬上限 " + stBytes(c.b2_hard_limit_bytes) + "（停止新归档）" +
+      "<br>状态：" + esc(sum) +
+      '<br><span class="sub">滚动清理按归档时间最旧优先；黑名单拉黑即直接清；B2 用量为内部账本估算，以 B2 控制台为准。</span>';
+  }
+  var fail = d.failed || [];
+  if ($("arFail")) {
+    $("arFail").innerHTML = fail.length
+      ? ('<div class="bad">最近失败 ' + fail.length + ' 条（保留 R2，可重试）</div>' +
+         fail.slice(0, 8).map(function (f) {
+           return '<div class="sub">#' + f.file_id + ' ' + esc(f.title || "") + ' · ' +
+             esc(String(f.last_error || "").slice(0, 80)) + '</div>';
+         }).join("") +
+         '<button class="btn sm ghost" id="arRetryFail" style="margin-top:6px">重试失败归档</button>')
+      : '<div class="sub">没有失败的归档记录</div>';
+    var rb = $("arRetryFail");
+    if (rb) rb.onclick = function () {
+      rb.disabled = true;
+      api("/api/admin/archive/run", { method: "POST", body: { retry_failed: true } }).then(function (r) {
+        rb.disabled = false;
+        if (!r.data.ok) { toast(r.data.error || "触发失败", "err"); return; }
+        toast("已触发重试失败归档", "ok"); archiveRunOut("已触发重试，稍后刷新", false);
+      }, function () { rb.disabled = false; toast("网络异常", "err"); });
+    };
+  }
+  var bs = d.books || [];
+  if ($("arBooks")) {
+    $("arBooks").innerHTML = bs.length ? bs.map(function (b) {
+      var mode = String(b.archive_mode || "inherit");
+      var days = (b.archive_n_days == null || b.archive_n_days === "") ? "" : String(b.archive_n_days);
+      return '<div class="lkrow" style="flex-wrap:wrap;gap:6px;padding:6px 0">' +
+        '<label class="sub" style="min-width:22px"><input type="checkbox" data-arbook="' + b.id + '"></label>' +
+        '<div class="lkq" style="min-width:120px"><b>#' + b.id + ' ' + esc(b.title) + '</b>' +
+          '<span class="sub">成品 ' + (b.total_files || 0) + ' · 已归档 ' + (b.archived_files || 0) +
+          ((b.failed_files || 0) ? (' · <span class="bad">失败 ' + b.failed_files + '</span>') : '') + '</span></div>' +
+        '<select data-armode="' + b.id + '" style="height:30px;width:auto;font-size:12px;padding:0 6px">' +
+          '<option value="inherit"' + (mode === "inherit" ? " selected" : "") + '>跟随全局</option>' +
+          '<option value="off"' + (mode === "off" ? " selected" : "") + '>单独关闭归档</option>' +
+          '<option value="custom"' + (mode === "custom" ? " selected" : "") + '>自定义天数</option></select>' +
+        '<input data-ardays="' + b.id + '" type="number" min="1" max="365" value="' + esc(days) + '" placeholder="N" style="height:30px;width:58px;font-size:12px"' + (mode === "custom" ? "" : " disabled") + '>' +
+        '<span class="sub">天</span>' +
+        '<button class="lnk" data-arsave="' + b.id + '">保存</button>' +
+        '<button class="lnk" data-ararch="' + b.id + '">立即归档</button>' +
+      '</div>';
+    }).join("") : '<div class="empty">还没有书</div>';
+  }
+  var tasks = d.tasks || [];
+  if ($("arTaskN")) $("arTaskN").textContent = tasks.length ? ("最近 " + tasks.length + " 条") : "";
+  if ($("arTasks")) {
+    $("arTasks").innerHTML = tasks.length ? tasks.map(function (t) {
+      var codeExp = t.code_expires_at ? (" · 码有效期至 " + sysUtcTime(t.code_expires_at)) : "";
+      return '<div class="lkrow" style="align-items:flex-start;padding:7px 0;flex-wrap:wrap;gap:6px">' +
+        '<div class="lkq"><b>QQ ' + esc(t.qq) + ' · 《' + esc(t.title || ("#" + t.book_id)) + '》</b>' +
+        '<span class="sub">' + REGEN_STATE_LABEL[t.status] || t.status + ' · ' + sysUtcTime(t.requested_at || t.created_at) + codeExp +
+        (t.error ? (' · <span class="bad">' + esc(String(t.error).slice(0, 80)) + '</span>') : '') + '</span></div>' +
+        (t.status === "done" ? '<button class="lnk" data-arnotify="' + esc(t.id) + '">重发通知</button>' : "") +
+      '</div>';
+    }).join("") : '<div class="empty">还没有重生成任务</div>';
+  }
+  Array.prototype.forEach.call(document.querySelectorAll("[data-armode]"), function (x) {
+    x.onchange = function () {
+      var id = x.getAttribute("data-armode");
+      var inp = document.querySelector('[data-ardays="' + id + '"]');
+      if (inp) inp.disabled = x.value !== "custom";
+    };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-arsave]"), function (x) {
+    x.onclick = function () {
+      var id = Number(x.getAttribute("data-arsave"));
+      var sel = document.querySelector('[data-armode="' + id + '"]');
+      var inp = document.querySelector('[data-ardays="' + id + '"]');
+      var mode = sel ? sel.value : "inherit";
+      var days = inp ? Number(inp.value) : 0;
+      if (mode === "custom" && !(days >= 1 && days <= 365)) { toast("自定义天数需在 1–365 之间", "err"); return; }
+      api("/api/admin/archive/book", { method: "POST", body: { book_id: id, archive_mode: mode, archive_n_days: mode === "custom" ? days : null } })
+        .then(function (r) {
+          if (!r.data.ok) { toast(r.data.error || "保存失败", "err"); return; }
+          toast("归档策略已保存", "ok"); loadArchive();
+        }, function () { toast("网络异常", "err"); });
+    };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-ararch]"), function (x) {
+    x.onclick = function () {
+      var id = Number(x.getAttribute("data-ararch"));
+      var bk = bs.filter(function (b) { return Number(b.id) === id; })[0] || {};
+      uiAsk({ title: "立即归档", html: "把《" + esc(bk.title || ("#" + id)) + "》当前可归档成品立即上传到 B2？<br><br>先上传校验成功才删 R2；失败保留 R2 可重试。", ok: "立即归档", danger: false }, function () {
+        api("/api/admin/archive/run", { method: "POST", body: { book_ids: [id] } }).then(function (r) {
+          if (!r.data.ok) { toast(r.data.error || "触发失败", "err"); return; }
+          toast("已触发归档任务，稍后刷新查看", "ok"); archiveRunOut("已触发，稍后刷新", false);
+        });
+      });
+    };
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-arnotify]"), function (x) {
+    x.onclick = function () {
+      var tid = x.getAttribute("data-arnotify");
+      x.disabled = true;
+      api("/api/admin/regen/notify", { method: "POST", body: { task_id: tid } }).then(function (r) {
+        x.disabled = false;
+        toast(r.data.ok ? "已重发通知邮件（新码替换旧码）" : (r.data.error || "发送失败"), r.data.ok ? "ok" : "err");
+      }, function () { x.disabled = false; toast("网络异常", "err"); });
+    };
+  });
+}
+function loadArchive() {
+  return api("/api/admin/archive").then(function (r) {
+    if (!r.data.ok) { toast(r.data.error || "归档数据读取失败", "err"); return; }
+    renderArchive(r.data);
+  }, function () { toast("归档数据读取失败", "err"); });
+}
+if ($("arRefresh")) $("arRefresh").onclick = function () { loadArchive(); };
+if ($("arSave")) $("arSave").onclick = function () {
+  var btn = this; btn.disabled = true;
+  api("/api/admin/archive/settings", { method: "POST", body: {
+    archive_enabled: $("arEnabled") ? $("arEnabled").checked : true,
+    archive_n_days: Number($("arDays") ? $("arDays").value : 7) || 7,
+    regen_enabled: $("arRegen") ? $("arRegen").checked : true,
+    regen_daily_per_book: Number($("arRegenDaily") ? $("arRegenDaily").value : 1) || 1,
+    regen_code_hours: Number($("arRegenHours") ? $("arRegenHours").value : 24) || 24,
+  } }).then(function (r) {
+    btn.disabled = false;
+    if (!r.data.ok) { toast(r.data.error || "保存失败", "err"); return; }
+    toast("归档与重生成设置已保存", "ok"); loadArchive();
+  }, function () { btn.disabled = false; toast("网络异常", "err"); });
+};
+if ($("arGc")) $("arGc").onclick = function () {
+  var btn = this; btn.disabled = true;
+  api("/api/admin/archive/gc-old", { method: "POST", body: {} }).then(function (r) {
+    btn.disabled = false;
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "清理失败", "err"); return; }
+    if ($("arGcOut")) $("arGcOut").textContent = "已清理历史版本成品 " + (d.purged || 0) + " 个，释放 " + stBytes(d.freed || 0);
+    toast("历史版本成品已清理", "ok"); loadArchive();
+  }, function () { btn.disabled = false; toast("网络异常", "err"); });
+};
+if ($("arBatch")) $("arBatch").onclick = function () {
+  var ids = [];
+  Array.prototype.forEach.call(document.querySelectorAll("[data-arbook]"), function (x) {
+    if (x.checked) ids.push(Number(x.getAttribute("data-arbook")));
+  });
+  if (!ids.length) { toast("先勾选要归档的书", "err"); return; }
+  uiAsk({ title: "批量立即归档", html: "把所选的 " + ids.length + " 本书当前可归档成品立即上传到 B2？<br><br>先上传校验成功才删 R2；失败保留 R2 可重试。", ok: "立即归档", danger: false }, function () {
+    api("/api/admin/archive/run", { method: "POST", body: { book_ids: ids } }).then(function (r) {
+      if (!r.data.ok) { toast(r.data.error || "触发失败", "err"); return; }
+      toast("已触发 " + ids.length + " 本书的归档任务", "ok"); archiveRunOut("已触发，稍后刷新", false);
+    });
+  });
+};
+
+/* ---------- 2026-12-26：备份 + 操作审计（系统信息页） ---------- */
+function sysUtcTime(s) {
+  if (!s) return "";
+  try {
+    var t = new Date(String(s).replace(" ", "T") + (/Z$/.test(String(s)) ? "" : "Z"));
+    return t.toLocaleString("zh-CN", { hour12: false });
+  } catch (_) { return String(s); }
+}
+function sysSize(n) {
+  n = Number(n || 0);
+  return n >= 1048576 ? (n / 1048576).toFixed(2) + " MB" : Math.max(0, Math.round(n / 1024)) + " KB";
+}
+function loadBackup() {
+  return api("/api/admin/backup").then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) {
+      if ($("bkMeta")) $("bkMeta").innerHTML = '<span class="bad">读取失败：' + esc(d.error || "未知错误") + '</span>';
+      return;
+    }
+    var m = d.meta || {}, files = d.files || [];
+    if ($("bkAt")) $("bkAt").textContent = m.at ? ("最近成功：" + sysUtcTime(m.at)) : "还没有备份";
+    if ($("bkMeta")) {
+      $("bkMeta").innerHTML = m.at
+        ? ('最近一次：<b>' + esc(sysUtcTime(m.at)) + '</b> · ' + m.tables + ' 张表 / ' + m.rows + ' 行 · ' +
+            esc(sysSize(m.bytes)) + ' · 触发：' + esc(m.trigger === "cron" ? "定时任务" : "手动") +
+            '<br>快照已用 AES-256-GCM 加密后存 R2 <code>backups/</code>（<code>.json.enc</code>，保留最近 14 份），下载后用 <code>poc/backup_decrypt.mjs</code> 解密；R2 对象（母本/成品/封面）不在快照里，需随桶一起保留。')
+        : '还没有备份。点「立即备份」生成第一份；也可在仓库配好定时工作流后自动备份。';
+    }
+    if ($("bkList")) {
+      $("bkList").innerHTML = files.length ? files.slice(0, 8).map(function (f) {
+        var nm = String(f.key || "").replace("backups/", "");
+        return '<div class="lkrow" style="padding:6px 0"><div class="lkq"><b>' + esc(nm) + '</b>' +
+          '<span class="sub">' + esc(sysSize(f.size)) + (f.enc ? " · 已加密" : " · 旧明文") + (f.uploaded ? " · " + esc(sysUtcTime(f.uploaded)) : "") + '</span></div>' +
+          '<a class="mini" style="text-decoration:none" href="/api/admin/backup/file?key=' + encodeURIComponent(f.key) + '">下载</a></div>';
+      }).join("") : '<div class="sub">还没有备份文件</div>';
+    }
+  }, function () { if ($("bkMeta")) $("bkMeta").innerHTML = '<span class="bad">读取失败，稍后再试</span>'; });
+}
+if ($("bkRefresh")) $("bkRefresh").onclick = function () { loadBackup(); };
+if ($("bkRun")) $("bkRun").onclick = function () {
+  var btn = this;
+  btn.disabled = true; btn.textContent = "备份中…";
+  api("/api/admin/backup/run", { method: "POST" }).then(function (r) {
+    btn.disabled = false; btn.textContent = "立即备份";
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "备份失败", "err"); return; }
+    toast("已备份 " + d.tables + " 张表 / " + d.rows + " 行（" + sysSize(d.bytes) + "）", "ok");
+    loadBackup(); loadAudit();
+  }, function () { btn.disabled = false; btn.textContent = "立即备份"; toast("备份失败，稍后再试", "err"); });
+};
+var AUDIT_LABEL = {
+  "login_ok": "登录成功", "login_fail": "登录失败", "login_blocked": "登录限频",
+  "blocklist.add": "拉黑", "blocklist.unban": "解除拉黑", "blocklist.edit": "改黑名单备注",
+  "blocklist.purge": "清理黑名单成品", "group.delete": "删除分组", "version.delete": "删除版本",
+  "version.restore": "恢复版本", "share.scope": "改分享范围", "codes.bulk": "批量改码",
+  "catalog.batch_del": "批量删书单条目", "cover.health": "封面巡检", "backup.run": "手动备份",
+  "backup.cron": "定时备份", "archive.settings": "改归档设置", "archive.book": "改按书归档策略",
+  "archive.manual": "手动归档", "archive.gc_old": "清理历史版本成品",
+  "archive.confirm": "归档确认删 R2", "archive.fail": "归档失败", "archive.plan_auto": "自动归档计划",
+  "archive.plan_manual": "手动归档计划", "regen.notify": "重发重生成通知"
+};
+function loadAudit() {
+  var q = ($("auditQ") && $("auditQ").value || "").trim();
+  return api("/api/admin/audit?limit=80" + (q ? "&q=" + encodeURIComponent(q) : "")).then(function (r) {
+    var d = r.data || {}, logs = d.logs || [];
+    if ($("auditN")) $("auditN").textContent = logs.length ? ("最近 " + logs.length + " 条") : "";
+    if (!d.ok) { if ($("auditList")) $("auditList").innerHTML = '<div class="bad">读取失败</div>'; return; }
+    if ($("auditList")) {
+      $("auditList").innerHTML = logs.length ? logs.map(function (x) {
+        var lb = AUDIT_LABEL[x.action] || x.action;
+        return '<div class="lkrow" style="padding:6px 0;align-items:flex-start"><div class="lkq">' +
+          '<b>' + esc(lb) + '</b>' + (x.target ? ' <span class="sub">' + esc(x.target) + '</span>' : '') +
+          (x.detail ? '<div class="sub">' + esc(x.detail) + '</div>' : '') +
+          '<span class="sub">' + esc(sysUtcTime(x.created_at)) + (x.ip ? " · " + esc(x.ip) : "") + '</span>' +
+          '</div></div>';
+      }).join("") : '<div class="empty">还没有审计记录</div>';
+    }
+  }, function () { if ($("auditList")) $("auditList").innerHTML = '<div class="bad">读取失败，稍后再试</div>'; });
+}
+if ($("auditRun")) $("auditRun").onclick = function () { loadAudit(); };
+if ($("auditQ")) $("auditQ").onkeydown = function (e) { if (e.key === "Enter") loadAudit(); };
+
 /* 当前书条：所有页面共用一份状态，避免"两个当前书"打架 */
 function syncBookBar(){
   var name = $("bbName"), meta = $("bbMeta"), tag = $("bbState");
@@ -5010,6 +6757,16 @@ function ppLoad(resetPage) {
     });
 }
 
+/* 剩余次数展示：多版本时显示总剩余（10）并可点 ▾ 展开每本明细；单版/无明细就是纯文本 */
+function vdetHtml(plain, vcs) {
+  if (!vcs || vcs.length <= 1) return '<span class="use">' + esc(plain) + '</span>';
+  var body = vcs.map(function (v) {
+    return '<div class="vrow"><span>' + esc(v.name || ("版本 " + v.id)) + '</span>' +
+      '<span>剩 <b>' + Number(v.left || 0) + '</b> 次（已用 ' + Number(v.used || 0) + '/' + Number(v.max || 0) + '）</span></div>';
+  }).join("");
+  return '<details class="vdet"><summary><span class="use">' + esc(plain) + '</span><span class="ar">▾</span></summary>' +
+    '<div class="vbody">' + body + '</div></details>';
+}
 /* 一行 = QQ ｜ 组 ｜ 已发码 ｜ 已出书(本书) ｜ 剩余 ｜ ··· */
 function ppRow(x) {
   var ck = '<input type="checkbox" class="ppck" data-ck="' + esc(x.qq) + '"' +
@@ -5025,14 +6782,15 @@ function ppRow(x) {
     tags += '<span class="tag ' + (x.in_scope ? "on" : "bad") + '">' +
             (x.in_scope ? "在范围" : "范围外") + '</span>';
   }
-  var left = (x.left_min === null || x.left_min === undefined)
-    ? "" : (Number(x.left_min) <= 0 ? "次数用完" : "剩 " + x.left_min + " 次");
+  var lraw = (x.left_sum !== null && x.left_sum !== undefined) ? x.left_sum : x.left_min;
+  var left = (lraw === null || lraw === undefined)
+    ? "" : (Number(lraw) <= 0 ? "次数用完" : "剩 " + lraw + " 次");
   /* 两行固定结构：第一行 QQ + 剩余次数（右对齐），第二行标签 + 分组。
-   * 之前是"一堆 flex 子项随便换行"，手机上一行三截、每行高度都不一样（运营截图反馈）。 */
+   * 2026-12-26：多版本显示总剩余（每版上限×版本数），点 ▾ 展开每本明细。 */
   return '<div class="rcrow pprow">' + ck +
     '<div class="rcq">' +
       '<div class="rc-line"><b>' + esc(x.qq) + '</b>' +
-        (left ? '<span class="use">' + left + '</span>' : '') + '</div>' +
+        (left ? vdetHtml(left, x.ver_counts) : '') + '</div>' +
       '<div class="rc-sub">' + tags + grp + '</div>' +
     '</div>' +
     '<details class="dots"><summary>···</summary><div class="dotmenu">' +
@@ -5667,8 +7425,6 @@ function renderCodes(list){
     $("ckBar").classList.add("hide");
     return;
   }
-  /* 批量栏平时收起，勾第一个才展开（收起态没有任何能立刻生效的按钮） */
-  if (!Object.keys(S.ck || {}).length) $("ckBar").classList.add("hide");
   $("codeList").innerHTML = list.map(function(c){
     /* 2026-12-12 第 5 条：范围里还没发码的人（后端合成 id=0 / no_code）。
      * 2026-12-13 第 1 条修正：运营指出"不是必须管理员发码才能下载"，
@@ -5681,14 +7437,15 @@ function renderCodes(list){
       var nOn = !!(S.ckNo && S.ckNo[c.qq]);
       /* 没码：已下载 0 次；上限按本书版本数 × 每版默认 */
       var perVer = Number($("genUses") && $("genUses").value) || 5;
-      var nCap = perVer * Math.max(1, ntv);
+      var nCap = Number(c.cap || 0) || (perVer * Math.max(1, ntv));
+      var nLeft = (c.left_sum !== null && c.left_sum !== undefined) ? Number(c.left_sum) : nCap;
       return '<div class="cr noco">' +
         '<div class="cr-top">' +
           '<input type="checkbox" class="ckn" data-ckn="' + esc(c.qq) + '"' + (nOn ? " checked" : "") + '>' +
           '<b>' + esc(c.qq) + '</b>' +
           '<span class="tag off">未发码</span>' +
           '<span class="tag ' + (nrv > 0 ? "on" : "off") + '">' + nrTxt + '</span>' +
-          '<span class="use">0/' + nCap + '</span></div>' +
+          vdetHtml(nLeft + '/' + nCap, c.ver_counts) + '</div>' +
         '<div class="cr-bot">' +
           '<button class="mini" data-ppcode="' + esc(c.qq) + '">给 TA 发码</button>' +
           (c.ready ? '<button class="mini" data-netdisk="' + esc(c.qq) + '" title="生成网盘备用链接（蓝奏云，1 天有效）">网盘</button>' : '') +
@@ -5709,8 +7466,9 @@ function renderCodes(list){
     var cls = (st.indexOf("用完") >= 0 || st.indexOf("作废") >= 0 || st.indexOf("过期") >= 0)
       ? "bad" : (st.indexOf("下载") >= 0 ? "on" : "off");
     if (st) tags += '<span class="tag ' + cls + '">' + esc(st) + '</span>';
-    var leftTxt = (c.left_min === null || c.left_min === undefined)
-      ? ("—/" + max) : (Math.max(0, Number(c.left_min)) + "/" + max);
+    var lsum = (c.left_sum !== null && c.left_sum !== undefined) ? c.left_sum : c.left_min;
+    var leftTxt = (lsum === null || lsum === undefined)
+      ? ("—/" + max) : (Math.max(0, Number(lsum)) + "/" + max);
     /* 勾选状态存在 S.ck 里（按 id），20 秒轮询重渲染后不会丢。 */
     var on = !!S.ck[c.id];
     return '<div class="cr' + ((c.status === "revoked" || c.expired) ? ' rev' : '') + '">' +
@@ -5718,18 +7476,19 @@ function renderCodes(list){
         '<input type="checkbox" class="ck" data-ckid="' + c.id + '"' + (on ? " checked" : "") + '>' +
         '<b>' + esc(c.qq) + '</b>' +
         tags +
-        '<span class="use">' + leftTxt + '</span></div>' +
+        vdetHtml(leftTxt, c.ver_counts) + '</div>' +
       '<div class="cr-bot">' +
         '<button class="code" data-id="' + c.id + '" data-code="' + esc(c.code) + '" title="点这里改暗号">' +
           esc(c.code) + '</button>' +
         '<button class="mini" data-cp="' + esc(c.code) + '">复制</button>' +
-        '<button class="mini" data-rs="' + c.id + '"' +
-          (used ? '' : ' style="opacity:.35"') + '>重置</button>' +
-        '<button class="mini" data-edit="' + c.id + '" title="改次数上限/有效期/备注">编辑</button>' +
-        '<button class="mini" data-regen="' + c.id + '" data-q="' + esc(c.qq) + '">换码</button>' +
-        '<button class="mini' + (c.status === "active" ? ' bad' : '') + '" data-id="' + c.id +
-          '" data-st="' + c.status + '">' + (c.status === "active" ? "作废" : "恢复") + '</button>' +
         (c.ready ? '<button class="mini" data-netdisk="' + esc(c.qq) + '" title="生成网盘备用链接（蓝奏云，1 天有效）">网盘</button>' : '') +
+        '<details class="dots"><summary>更多 ▾</summary><div class="dotmenu">' +
+          '<button type="button" data-rs="' + c.id + '"' + (used ? '' : ' style="opacity:.55"') + '>重置次数' + (used ? ("（已用 " + used + " 次）") : "（未用）") + '</button>' +
+          '<button type="button" data-edit="' + c.id + '">编辑（次数 / 有效期 / 备注）</button>' +
+          '<button type="button" data-regen="' + c.id + '" data-q="' + esc(c.qq) + '">换码</button>' +
+          '<button type="button" class="' + (c.status === "active" ? "bad" : "") + '" data-id="' + c.id +
+            '" data-st="' + c.status + '">' + (c.status === "active" ? "作废" : "恢复") + '</button>' +
+        '</div></details>' +
       '</div></div>';
   }).join("");
   /* 事件委托：整张码表只绑一次监听（原来是每行 5 个按钮各自绑，
@@ -5839,20 +7598,32 @@ function ckNoQqs(){
   return Object.keys(S.ckNo || {}).filter(function (q) { return alive[q]; });
 }
 function syncCk(){
-  var n = ckIds().length + ckNoQqs().length, total = (S.codes || []).length;
+  var codeN = ckIds().length, noN = ckNoQqs().length, n = codeN + noN, total = (S.codes || []).length;
   var bar = $("ckBar");
-  if (bar) bar.classList.toggle("hide", !n);      // 有勾选才展开批量栏
-  var el = $("ckN"); if (el) el.textContent = "已选 " + n + " / " + total;
+  /* 2026-12-26：只要码表非空就显示批量栏（全选入口不再要求"先勾一条"才出现）；
+   * 0 勾选时按钮全部禁用，保持"收起态没有可立即生效的按钮"的安全目的。 */
+  if (bar) bar.classList.toggle("hide", !total);
+  var el = $("ckN");
+  var allN = Number(S.codeTotal || 0);
+  if (el) el.textContent = "已选 " + n + " 条" +
+    (total ? (" / 当前显示 " + total + (allN > total ? " / 共 " + allN : "")) : "");
   /* 只有未发码的人被选中时，码操作（作废/重置/换码）无意义，只留「给选中的人发码」；
    * 一旦同时选了已发码的人，就把码操作放出来。避免运营对着空码点「作废」。 */
-  var onlyNo = n > 0 && ckIds().length === 0;
+  var onlyNo = n > 0 && codeN === 0;
   ["ckRevoke","ckActive","ckReset","ckRegenKeep","ckRegenClear","ckCopy"].forEach(function (id) {
-    var b = $(id); if (b) b.classList.toggle("hide", onlyNo);
+    var b = $(id); if (!b) return;
+    b.classList.toggle("hide", onlyNo);
+    b.disabled = !codeN;
   });
   var cb = $("ckIssue");
-  if (cb) cb.classList.toggle("hide", ckNoQqs().length === 0);
+  if (cb) { cb.classList.toggle("hide", noN === 0); cb.disabled = !noN; }
   var all = $("ckAll");
-  if (all) { all.checked = !!(total && n === total); all.indeterminate = !!(n && n < total); }
+  if (all) {
+    all.checked = !!(total && n === total);
+    all.indeterminate = !!(n && n < total);
+    all.title = "全选当前显示的 " + total + " 条" +
+      (allN > total ? "（共 " + allN + " 条，其余请用搜索或分批操作）" : "");
+  }
 }
 function bulkCodes(action, label){
   var ids = ckIds();
@@ -5860,8 +7631,11 @@ function bulkCodes(action, label){
   if (!confirm("对选中的 " + ids.length + " 人执行「" + label + "」？")) return;
   api("/api/admin/codes/bulk", { method: "POST", body: { ids: ids, action: action } })
     .then(function (r) {
-      if (r.data.ok) { S.ck = {}; loadCodes(); }
-      else alert(r.data.error || "批量操作失败");
+      if (r.data.ok) {
+        var cn = Number(r.data.changed != null ? r.data.changed : ids.length);
+        S.ck = {}; loadCodes();
+        toast("已" + label + " " + cn + " 条码", "ok");
+      } else alert(r.data.error || "批量操作失败");
     });
 }
 $("ckAll").onchange = function () {
@@ -5935,7 +7709,7 @@ function toast(msg, kind){
   clearTimeout(TOAST_T);
   /* 固定 2.8 秒对含 URL/多条原因的长提示根本不够读完（前端评审 P2-4） */
   var chars = String(msg == null ? "" : msg).length;
-  var ms = chars > 80 ? 7000 : chars > 40 ? 4500 : 2800;
+  var ms = chars > 80 ? 8000 : chars > 40 ? 5500 : 4500;
   TOAST_T = setTimeout(function(){ el.classList.add("hide"); }, ms);
 }
 function showToastEl(){ $("toast").classList.remove("hide"); }
@@ -6289,13 +8063,18 @@ function loadStats(){
  * 只在码表面板可见且没有输入焦点时刷新，避免打断正在改码的操作。 */
 setInterval(function () {
   if (document.visibilityState !== "visible") return;
-  if ($("tab-list").classList.contains("hide")) return;
   var a = document.activeElement;
   if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return;
-  /* 刚在面板里操作过（点开 ··· 菜单、改了码）→ 10 秒内不重渲染。
-   * 重渲染会把展开的菜单收起来、把焦点弹走，桌面双栏时特别明显。 */
-  if (Date.now() - (S.listTouch || 0) < 10000) return;
-  loadCodes();
+  if (!$("tab-list").classList.contains("hide")) {
+    /* 刚在面板里操作过（点开 ··· 菜单、改了码）→ 10 秒内不重渲染。
+     * 重渲染会把展开的菜单收起来、把焦点弹走，桌面双栏时特别明显。 */
+    if (Date.now() - (S.listTouch || 0) < 10000) return;
+    loadCodes();
+  } else if (typeof PP !== "undefined" && PP.loaded &&
+             !$("tab-people").classList.contains("hide")) {
+    if (document.querySelector("#ppList .ppck:checked")) return;
+    ppLoad(false);
+  }
 }, 20000);
 /* 记录"最后一次在码表面板里的交互"，给上面的冷却用 */
 ["click", "change", "keydown"].forEach(function (ev) {
@@ -6567,14 +8346,109 @@ function fillGaps(d) {
   });
 }
 
-var CAT = { items: [], bundles: [], links: [], books: [], pv: [], pvPending: [], cover: "", itemId: null, bookId: null, tab: "items", filter: "all", coverBusy: false, extracting: false, bnEditId: null, bnBooksId: null };
+var CAT = { items: [], bundles: [], links: [], books: [], thumbs: {}, pv: [], pvPending: [], cover: "", itemId: null, bookId: null, tab: "items", filter: "all", coverBusy: false, extracting: false, bnEditId: null, bnBooksId: null };
+/* ---------- 2026-12-26：封面缩略图（管理端浏览器压缩上传；公开页直接用 /c/t-* 小图） ---------- */
+var THUMB_TRY = {};
+function catThumbName(u) {
+  var m = String(u || "").match(/\\/c\\/(book-[0-9]{1,12}|p-[a-f0-9]{8,40})(?:\\?.*)?$/);
+  return m ? m[1] : "";
+}
+function catThumbUrlOf(u) {
+  var s0 = String(u || "");
+  return s0 ? s0.replace(/\\/c\\/(book-[0-9]{1,12}|p-[a-f0-9]{8,40})/, "/c/t-$1") : "";
+}
+var THUMB_RETRY = 0;
+function catEnsureThumbs() {
+  var miss = (CAT.items || []).filter(function (it) {
+    var n = catThumbName(it.cover_url);
+    return n && !(CAT.thumbs && CAT.thumbs[n]) && !THUMB_TRY[n];
+  });
+  if (!miss.length) return;
+  miss.forEach(function (it) { THUMB_TRY[catThumbName(it.cover_url)] = 1; });
+  var q = miss.slice(0, 20), i = 0;
+  function next() {
+    if (i >= q.length) {
+      var left = q.filter(function (it) {
+        var n = catThumbName(it.cover_url);
+        return n && !(CAT.thumbs && CAT.thumbs[n]);
+      });
+      if (left.length && THUMB_RETRY < 2) {
+        THUMB_RETRY++;
+        setTimeout(function () { catEnsureThumbs(); }, 8000);
+      }
+      return;
+    }
+    catMakeThumb(q[i++], next);
+  }
+  next(); next();
+}
+function catMakeThumb(it, done) {
+  var name = catThumbName(it.cover_url);
+  if (!name) { done(); return; }
+  var img = new Image();
+  img.crossOrigin = "anonymous";
+  var fin = false, timer = setTimeout(function () { give(false); }, 30000);
+  function give(ok) {
+    if (fin) return;
+    fin = true; clearTimeout(timer);
+    if (!ok) delete THUMB_TRY[name];
+    done();
+  }
+  img.onload = function () {
+    try {
+      var nw = img.naturalWidth || 0, nh = img.naturalHeight || 0;
+      if (!nw || !nh) { give(false); return; }
+      var w = Math.min(360, nw), h = Math.max(1, Math.round(nh * w / nw));
+      var cv = document.createElement("canvas");
+      cv.width = w; cv.height = h;
+      var cx = cv.getContext("2d");
+      cx.fillStyle = "#fff"; cx.fillRect(0, 0, w, h);
+      cx.drawImage(img, 0, 0, w, h);
+      var data = catCanvasData(cv, 0.78);
+      if (data.length > 200000) data = catCanvasData(cv, 0.62);
+      if (data.length > 320000) { give(false); return; }
+      var tu = catThumbUrlOf(it.cover_url);
+      api("/api/admin/catalog/thumb", { method: "POST", body: { name: name, data: data } }).then(function (r) {
+        if (r.data && r.data.ok) {
+          CAT.thumbs = CAT.thumbs || {}; CAT.thumbs[name] = 1;
+          it.cover_thumb = tu;
+          Array.prototype.forEach.call(document.querySelectorAll('#catList img[data-thumb="' + name + '"]'), function (im) {
+            im.src = tu + (tu.indexOf("?") >= 0 ? "&" : "?") + "t=" + Date.now();
+          });
+          give(true);
+        } else give(false);
+      }, function () { give(false); });
+    } catch (e) { give(false); }
+  };
+  img.onerror = function () { give(false); };
+  img.src = it.cover_url;
+}
+function catCoverHealthCheck() {
+  var btn = $("catCoverHealth");
+  if (btn) { btn.disabled = true; btn.textContent = "巡检中…"; }
+  api("/api/admin/catalog/cover-health", { method: "POST" }).then(function (r) {
+    if (btn) { btn.disabled = false; btn.textContent = "巡检封面"; }
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "巡检失败", "err"); return; }
+    var rest = (d.no_cover || []).length + (d.broken || []).length;
+    toast("封面巡检：正常 " + d.healthy + " · 自动补齐 " + d.fixed + " · 仍缺 " + rest, rest ? "err" : "ok");
+    if (d.fixed > 0 || rest > 0) catLoad();
+  }, function () {
+    if (btn) { btn.disabled = false; btn.textContent = "巡检封面"; }
+    toast("巡检失败，稍后再试", "err");
+  });
+}
 function catLoad() {
   return api("/api/admin/catalog").then(function (r) {
     var d = r.data || {};
     if (!d.ok) { toast(d.error || "书单加载失败", "err"); return; }
     CAT.items = d.items || []; CAT.bundles = d.bundles || [];
     CAT.links = d.links || []; CAT.books = d.books || [];
+    CAT.thumbs = {};
+    (d.thumbs || []).forEach(function (n) { CAT.thumbs[n] = 1; });
+    THUMB_RETRY = 0;
     catRenderAll();
+    catEnsureThumbs();
   }, function () { if ($("catList")) $("catList").innerHTML = '<div class="empty">加载失败，点刷新重试</div>'; });
 }
 function catTab(t) {
@@ -6630,7 +8504,7 @@ function catRenderLinks() {
 function catRenderItems() {
   var box = $("catList"); if (!box) return;
   if (!CAT.items.length) {
-    box.innerHTML = '<div class="empty">还没有书单条目：点「从书库添加书籍」或「+ 新建纯条目」。</div>';
+    box.innerHTML = '<div class="empty">还没有书单条目：点「＋ 添加 ▾」从书库添加或新建条目。</div>';
     catSelCount(); return;
   }
   var list = catVisibleItems();
@@ -6638,32 +8512,50 @@ function catRenderItems() {
     box.innerHTML = '<div class="empty">当前筛选（' + (CAT.filter === "free" ? "免费" : "付费") + '）下没有书单条目</div>';
     catSelCount(); return;
   }
-  var bn = {}; CAT.bundles.forEach(function (b) { bn[b.id] = b; });
+  var bn = {}; CAT.bundles.forEach(function (b) { bn[String(b.id)] = b; });
+  /* 2026-12-26：紧凑可操作卡片——上架开关 / 免费付费 / 价格 / 打包组 直接点；
+   * 整卡或「编辑」进弹窗；排序/重新提取封面/删除收进「更多 ▾」。 */
   box.innerHTML = list.map(function (it) {
-    var cover = it.cover_url
-      ? '<img src="' + esc(it.cover_url) + '" style="width:42px;height:56px;object-fit:cover;border-radius:4px;flex:none;background:#eee" alt="">'
-      : '<div style="width:42px;height:56px;border-radius:4px;background:#f2f0ea;color:#aaa;font-size:9px;display:flex;align-items:center;justify-content:center;flex:none">无封面</div>';
-    var bunTag = "";
-    if (it.bundle_id && bn[it.bundle_id]) bunTag = '<span class="tag on">' + esc(bn[it.bundle_id].name) + '</span>';
-    else if (!it.is_free) bunTag = '<span class="tag off">不打包</span>';
-    var tags = (it.active ? '<span class="tag on">上架</span>' : '<span class="tag off">下架</span>')
-      + (it.is_free ? '<span class="tag free">免费</span>' : '<span class="tag">¥' + (it.promo_price != null ? it.promo_price : it.price) + '</span>')
-      + bunTag;
-    return '<div class="cr" style="padding:8px 10px">' +
-      '<div class="cr-top" style="gap:8px;align-items:flex-start">' +
-        '<input type="checkbox" class="catck" data-id="' + it.id + '" style="margin-top:20px;flex:none">' + cover +
-        '<div style="flex:1;min-width:0">' +
-          '<div style="font-weight:700;font-size:14px;word-break:break-all">' + esc(it.title) + '</div>' +
-          '<div class="row" style="gap:4px;flex-wrap:wrap;margin-top:3px">' + tags + '</div>' +
-          '<div class="sub" style="margin-top:3px">' + esc([it.author || "待补充", it.ctype || "待补充", it.ver || "待补充"].join(" · ")) + '</div>' +
+    var csrc = it.cover_thumb || it.cover_url || "";
+    var cname = catThumbName(it.cover_url);
+    var cover = csrc
+      ? '<img class="cat-cover" data-thumb="' + esc(cname) + '" src="' + esc(csrc) + '" loading="lazy" decoding="async" alt="">'
+      : '<div class="cat-cov-none">无封面</div>';
+    var bun = it.bundle_id ? bn[String(it.bundle_id)] : null;
+    var bunTag = bun
+      ? '<span class="tag on">' + esc(bun.name) + '</span>'
+      : (!it.is_free ? '<span class="tag off">不打包</span>' : '');
+    var priceTxt = "¥" + (it.promo_price != null ? it.promo_price : it.price);
+    var meta = [it.author || "待补充", it.ctype || "待补充", it.ver || "待补充"].join(" · ");
+    return '<div class="cat-card" data-citem="' + it.id + '">' +
+      '<div class="cat-main">' +
+        '<input type="checkbox" class="catck" data-id="' + it.id + '" aria-label="选择条目">' +
+        cover +
+        '<div class="cat-info">' +
+          '<div class="cat-t-row">' +
+            '<span class="cat-title" title="' + esc(it.title) + '">' + esc(it.title) + '</span>' +
+            '<button type="button" class="cat-tog ' + (it.active ? "on" : "off") + '" data-ctog="' + it.id +
+              '" title="点击切换上架/下架">' + (it.active ? "已上架" : "已下架") + '</button>' +
+          '</div>' +
+          '<div class="cat-s-row">' +
+            '<button type="button" class="cat-pay ' + (it.is_free ? "free" : "paid") + '" data-cpay="' + it.id +
+              '" title="点击切换免费/付费">' + (it.is_free ? "免费" : "付费") + '</button>' +
+            (it.is_free ? '' : '<button type="button" class="cat-price" data-cprice="' + it.id +
+              '" title="点击改价格/活动价">' + esc(priceTxt) + '</button>') +
+            bunTag +
+          '</div>' +
+          '<div class="cat-meta sub">' + esc(meta) + '</div>' +
+          (it.note ? '<div class="cat-note">' + esc(it.note) + '</div>' : '') +
         '</div>' +
       '</div>' +
-      '<div class="cr-bot" style="margin-top:6px">' +
-        '<button class="mini" data-ce="' + it.id + '">编辑</button>' +
-        '<button class="mini bad" data-cdel="' + it.id + '">删除</button>' +
-        '<span style="flex:1"></span>' +
-        '<button class="mini" data-cup="' + it.id + '" title="上移">↑</button>' +
-        '<button class="mini" data-cdn="' + it.id + '" title="下移">↓</button>' +
+      '<div class="cat-act">' +
+        '<button type="button" class="mini" data-ce="' + it.id + '">编辑</button>' +
+        '<details class="dots"><summary>更多 ▾</summary><div class="dotmenu">' +
+          '<button type="button" data-cup="' + it.id + '">上移</button>' +
+          '<button type="button" data-cdn="' + it.id + '">下移</button>' +
+          '<button type="button" data-crecov="' + it.id + '">重新提取封面</button>' +
+          '<button type="button" class="bad" data-cdel="' + it.id + '">删除</button>' +
+        '</div></details>' +
       '</div></div>';
   }).join("");
   if ($("catAll")) $("catAll").checked = false;
@@ -6720,17 +8612,25 @@ function catProg(show, pct, txt) {
 function catPvRender() {
   var g = $("cePvGrid"); if (!g) return;
   var html = (CAT.pv || []).map(function (u, i) {
-    return '<span style="position:relative;display:inline-block"><img src="' + esc(u) +
-      '" style="width:54px;height:54px;object-fit:cover;border-radius:4px;background:#f2f0ea">' +
-      '<button type="button" class="mini bad" data-pvdel="' + i +
-      '" style="position:absolute;top:-7px;right:-7px;padding:0 5px;line-height:16px;border-radius:9px">×</button></span>';
+    return '<div class="pv-cell"><img src="' + esc(u) + '" data-pvbig="' + esc(u) + '" alt="预览图">' +
+      '<button type="button" class="pv-del" data-pvdel="' + i + '">删除</button></div>';
   }).join("");
   html += (CAT.pvPending || []).map(function (u) {
-    return '<span style="position:relative;display:inline-block;width:54px;height:54px;border-radius:4px;overflow:hidden;background:#f2f0ea">' +
-      '<img src="' + esc(u) + '" style="width:54px;height:54px;object-fit:cover;opacity:.45">' +
-      '<span style="position:absolute;left:0;right:0;bottom:0;background:rgba(0,0,0,.55);color:#fff;font-size:9px;text-align:center;padding:1px 0">上传中</span></span>';
+    return '<div class="pv-cell pending"><img src="' + esc(u) + '" alt="">' +
+      '<span class="pv-wait">上传中…</span></div>';
   }).join("");
-  g.innerHTML = html || '<span class="sub">还没有预览图</span>';
+  g.innerHTML = html || '<div class="sub" style="grid-column:1/-1">还没有预览图</div>';
+}
+/* 编辑弹窗四段：常改 / 基础 / 图片 / 展示 */
+function ceTabShow(t) {
+  var tab = (t === "base" || t === "img" || t === "show") ? t : "quick";
+  Array.prototype.forEach.call(document.querySelectorAll("#ceTabs button[data-cetab]"), function (b) {
+    b.classList.toggle("on", b.getAttribute("data-cetab") === tab);
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("#ceBody .ce-pane"), function (p) {
+    p.classList.toggle("hide", p.getAttribute("data-cepane") !== tab);
+  });
+  if ($("ceBody")) $("ceBody").scrollTop = 0;
 }
 function catOpenEdit(it) {
   catFillBundleSel();
@@ -6747,6 +8647,7 @@ function catOpenEdit(it) {
   $("ceBundleId").value = (it && it.bundle_id) ? String(it.bundle_id) : "";
   $("ceNote").value = it ? (it.note || "") : "";
   $("ceActive").checked = it ? !!it.active : true;
+  if ($("ceActive2")) $("ceActive2").checked = $("ceActive").checked;
   CAT.cover = it ? (it.cover_url || "") : "";
   CAT.pv = it ? (it.previews || []).slice() : [];
   CAT.pvPending = [];
@@ -6765,6 +8666,7 @@ function catOpenEdit(it) {
   $("ceErr").textContent = "";
   catProg(false);
   catPayMode(); catCoverShow(); catPvRender();
+  ceTabShow("quick");
   $("catEditWrap").classList.remove("hide");
 }
 function catUpsertItem(it) {
@@ -6772,7 +8674,15 @@ function catUpsertItem(it) {
   for (var i = 0; i < CAT.items.length; i++) if (String(CAT.items[i].id) === String(it.id)) { k = i; break; }
   if (k >= 0) CAT.items[k] = it; else CAT.items.push(it);
 }
-/* 浏览器端压缩图片（长边 maxDim，jpeg 质量 quality），返回 dataURL */
+/* 浏览器端压缩图片（长边 maxDim，优先 WebP，不支持自动回退 JPEG），返回 dataURL */
+function catCanvasData(cv, quality) {
+  var q = quality || 0.82, out = "";
+  try { out = cv.toDataURL("image/webp", q); } catch (e) { out = ""; }
+  if (!out || out.indexOf("data:image/webp") !== 0) {
+    try { out = cv.toDataURL("image/jpeg", q); } catch (e2) { out = ""; }
+  }
+  return out;
+}
 function catReadImage(file, maxDim, quality, cb) {
   var url = "";
   try { url = URL.createObjectURL(file); } catch (e) { url = ""; }
@@ -6794,8 +8704,7 @@ function catReadImage(file, maxDim, quality, cb) {
     var ctx = cv.getContext("2d");
     ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, cw, ch);
     ctx.drawImage(img, 0, 0, cw, ch);
-    var out = "";
-    try { out = cv.toDataURL("image/jpeg", quality || 0.82); } catch (e) { out = ""; }
+    var out = catCanvasData(cv, quality || 0.82);
     try { URL.revokeObjectURL(url); } catch (e3) {}
     if (!out) { fallback(); return; }
     cb(out);
@@ -6820,6 +8729,15 @@ function catDropPending(local) {
 
 if ($("catEditWrap")) $("catEditWrap").onclick = function (e) { if (e.target === this) this.classList.add("hide"); };
 if ($("ceCancel")) $("ceCancel").onclick = function () { $("catEditWrap").classList.add("hide"); };
+if ($("ceCloseTop")) $("ceCloseTop").onclick = function () { $("catEditWrap").classList.add("hide"); };
+if ($("ceTabs")) $("ceTabs").onclick = function (e) {
+  var b = e.target && e.target.closest ? e.target.closest("button[data-cetab]") : null;
+  if (b) ceTabShow(b.getAttribute("data-cetab"));
+};
+if ($("ceActive")) $("ceActive").onchange = function () { if ($("ceActive2")) $("ceActive2").checked = this.checked; };
+if ($("ceActive2")) $("ceActive2").onchange = function () { if ($("ceActive")) $("ceActive").checked = this.checked; };
+if ($("catPvClose")) $("catPvClose").onclick = function () { $("catPvModal").classList.add("hide"); };
+if ($("catPvModal")) $("catPvModal").onclick = function (e) { if (e.target === this) this.classList.add("hide"); };
 ["ceFree", "cePaid"].forEach(function (id) { var el = $(id); if (el) el.addEventListener("change", catPayMode); });
 
 if ($("ceCoverUp") && $("ceCoverFile")) {
@@ -6895,8 +8813,13 @@ if ($("cePvUp") && $("cePvFile")) {
 }
 if ($("cePvGrid")) $("cePvGrid").onclick = function (e) {
   var t = e.target;
-  if (t && t.hasAttribute && t.hasAttribute("data-pvdel")) {
-    CAT.pv.splice(Number(t.getAttribute("data-pvdel")), 1); catPvRender();
+  if (!t || !t.hasAttribute) return;
+  if (t.hasAttribute("data-pvdel")) {
+    CAT.pv.splice(Number(t.getAttribute("data-pvdel")), 1); catPvRender(); return;
+  }
+  if (t.hasAttribute("data-pvbig")) {
+    $("catPvBig").src = t.getAttribute("data-pvbig");
+    $("catPvModal").classList.remove("hide");
   }
 };
 if ($("ceExtract")) $("ceExtract").onclick = function () {
@@ -7079,6 +9002,7 @@ if ($("catTabs")) $("catTabs").onclick = function (e) {
   var b = e.target.closest ? e.target.closest("button[data-ct]") : null; if (!b) return;
   catTab(b.getAttribute("data-ct"));
 };
+if ($("catCoverHealth")) $("catCoverHealth").onclick = catCoverHealthCheck;
 if ($("catFilter")) $("catFilter").onclick = function (e) {
   var b = e.target.closest ? e.target.closest("button[data-cf]") : null; if (!b) return;
   CAT.filter = b.getAttribute("data-cf");
@@ -7201,6 +9125,78 @@ if ($("bnBooksSave")) $("bnBooksSave").onclick = function () {
 if ($("tab-catalog")) $("tab-catalog").onclick = function (e) {
   var t = e.target; if (!t || !t.getAttribute) return;
   var A = function (n) { return t.getAttribute(n); };
+  /* 2026-12-26：整卡点击进编辑（按钮/菜单/勾选等交互元素除外） */
+  var cardEl = t.closest ? t.closest("[data-citem]") : null;
+  if (cardEl && !(t.closest && t.closest("button,summary,input,a,select,textarea,details"))) {
+    var ci0 = CAT.items.filter(function (x) { return String(x.id) === cardEl.getAttribute("data-citem"); })[0];
+    if (ci0) catOpenEdit(ci0);
+    return;
+  }
+  if (t.hasAttribute("data-ctog")) {
+    var itg = CAT.items.filter(function (x) { return String(x.id) === A("data-ctog"); })[0];
+    if (!itg) return;
+    var nextA = itg.active ? 0 : 1;
+    api("/api/admin/catalog/items/" + itg.id, { method: "PATCH", body: { active: nextA } }).then(function (r) {
+      var d = r.data || {};
+      if (!d.ok) { toast(d.error || "操作失败", "err"); return; }
+      if (d.item) catUpsertItem(d.item); else itg.active = !!nextA;
+      catRenderAll();
+      toast(nextA ? "已上架" : "已下架", "ok");
+    }, function () { toast("网络异常，没保存上", "err"); });
+    return;
+  }
+  if (t.hasAttribute("data-cpay")) {
+    var itp = CAT.items.filter(function (x) { return String(x.id) === A("data-cpay"); })[0];
+    if (!itp) return;
+    var nextF = itp.is_free ? 0 : 1;
+    api("/api/admin/catalog/items/" + itp.id, { method: "PATCH", body: { is_free: nextF } }).then(function (r) {
+      var d = r.data || {};
+      if (!d.ok) { toast(d.error || "操作失败", "err"); return; }
+      if (d.item) catUpsertItem(d.item); else itp.is_free = !!nextF;
+      catRenderAll();
+      toast(nextF ? "已设为免费" : "已设为付费" + ((itp.price || 0) <= 0 ? "（点价格改金额）" : ""), "ok");
+    }, function () { toast("网络异常，没保存上", "err"); });
+    return;
+  }
+  if (t.hasAttribute("data-cprice")) {
+    var itpr = CAT.items.filter(function (x) { return String(x.id) === A("data-cprice"); })[0];
+    if (!itpr) return;
+    openForm("改价格 · " + (itpr.title || ""), [
+      { k: "price", label: "单本价（元）", type: "number", value: itpr.price != null ? itpr.price : 0 },
+      { k: "promo", label: "活动价（可选，留空 = 无）", type: "number", value: itpr.promo_price != null ? itpr.promo_price : "" }
+    ], function (v) {
+      var body = { price: Math.max(0, Number(v.price) || 0),
+                   promo_price: (v.promo === "" || v.promo == null) ? null : Math.max(0, Number(v.promo) || 0) };
+      api("/api/admin/catalog/items/" + itpr.id, { method: "PATCH", body: body }).then(function (r) {
+        var d = r.data || {};
+        if (!d.ok) { toast(d.error || "保存失败", "err"); return; }
+        if (d.item) catUpsertItem(d.item); else { itpr.price = body.price; itpr.promo_price = body.promo_price; }
+        closeForm(); catRenderAll(); toast("价格已更新", "ok");
+      }, function () { toast("网络异常", "err"); });
+    });
+    return;
+  }
+  if (t.hasAttribute("data-crecov")) {
+    var itc = CAT.items.filter(function (x) { return String(x.id) === A("data-crecov"); })[0];
+    if (!itc) return;
+    var btnTxt = t.textContent;
+    t.disabled = true; t.textContent = "提取中…";
+    api("/api/admin/catalog/items/" + itc.id + "/cover", { method: "POST" }).then(function (r) {
+      t.disabled = false; t.textContent = btnTxt;
+      var d = r.data || {};
+      if (!d.ok) { toast(d.error || "提取失败", "err"); return; }
+      itc.cover_url = d.cover_url;
+      itc.cover_thumb = catThumbUrlOf(d.cover_url);
+      var nm = catThumbName(d.cover_url);
+      if (nm && CAT.thumbs) delete CAT.thumbs[nm];
+      catRenderItems(); catEnsureThumbs();
+      toast("已从母本重新提取封面", "ok");
+    }, function () {
+      t.disabled = false; t.textContent = btnTxt;
+      toast("网络异常，提取失败", "err");
+    });
+    return;
+  }
   if (t.hasAttribute("data-lcopy")) { copyText(A("data-lcopy"), t); return; }
   if (t.hasAttribute("data-ltog")) {
     var st = A("data-lst") === "active" ? "disabled" : "active";
@@ -7509,26 +9505,80 @@ function pmNdSelected() {
     };
   });
 }
+function pmNdShort(s, n) {
+  var t = String(s == null ? "" : s).replace(/\\s+/g, " ").trim();
+  if (!t) return "";
+  n = n || 22;
+  return t.length > n ? t.slice(0, n) + "…" : t;
+}
 function pmNdRender() {
   var box = $("pmNdBooks"); if (!box) return;
-  var html = "";
-  if (PMND.books.length) {
-    html += '<div class="sub" style="font-weight:600;margin:2px 0 4px">可分享的书（普通版）</div>' +
-      '<label class="chk" style="display:block;margin:3px 0"><input type="checkbox" id="pmNdAll"> 全选普通书</label>' +
-      PMND.books.map(function (b) {
-        return '<label class="chk" style="display:block;margin:4px 0 4px 2px"><input type="checkbox" class="pmndck" data-kind="normal" data-bid="' + b.id + '" data-vid="0" data-title="' + esc(b.title) + '"> ' +
-          '<b>' + esc(b.title) + '</b> ' + (b.open ? '<span class="tag on">开放中</span>' : '<span class="tag off">已关闭（仍可发网盘）</span>') +
-          '</label>';
-      }).join("");
+  var groups = [], map = {};
+  (PMND.books || []).forEach(function (b) {
+    var o = { id: Number(b.id), title: String(b.title || ("书 " + b.id)), normal: b, customs: [] };
+    map[o.id] = o; groups.push(o);
+  });
+  (PMND.customs || []).forEach(function (v) {
+    var id = Number(v.book_id);
+    var o = map[id];
+    if (!o) { o = { id: id, title: String(v.book_title || ("书 " + id)), normal: null, customs: [] }; map[id] = o; groups.push(o); }
+    o.customs.push(v);
+  });
+  if (!groups.length) {
+    box.innerHTML = '<div class="empty">这个 QQ 当前没有可分享的书，也没有生效中的定制书</div>';
+    return;
   }
-  if (PMND.customs.length) {
-    html += '<div class="sub" style="font-weight:600;margin:8px 0 4px">定制书（只在本页发放，不进领取页）</div>' +
-      PMND.customs.map(function (v) {
-        return '<label class="chk" style="display:block;margin:4px 0 4px 2px"><input type="checkbox" class="pmndck" data-kind="custom" data-bid="' + v.book_id + '" data-vid="' + v.version_id + '" data-title="' + esc(v.book_title) + '" data-label="' + esc(v.label || "") + '"> ' +
-          '<b>' + esc(v.book_title) + '</b> <span class="tag on">定制</span> <span class="sub">' + esc(v.label || ("版本 " + v.version_no)) + '</span></label>';
-      }).join("");
-  }
-  box.innerHTML = html || '<div class="empty">这个 QQ 当前没有可分享的书，也没有生效中的定制书</div>';
+  var html = '<div class="pndlegend">' +
+    '<div><b>普通版</b>：走领取页 / 分享短链；已有成品直接用，缺的自动补打标（写入 R2）。</div>' +
+    '<div><b>定制版</b>：只用于本次发网盘（Actions 内打标直传蓝奏，不写 R2；不进领取页 / 公开书单）。</div>' +
+    '</div>' +
+    '<label class="chk pndall"><input type="checkbox" id="pmNdAll"> 全选全部书（普通版 + 定制版）</label>';
+  html += groups.map(function (g) {
+    var opts = "";
+    if (g.normal) {
+      opts += '<label class="chk pndopt"><input type="checkbox" class="pmndck" data-kind="normal" data-bid="' + g.id +
+        '" data-vid="0" data-title="' + esc(g.title) + '">' +
+        '<span class="tag">普通版</span><span class="sub">' +
+        (g.normal.open ? '开放中 · 走领取页/短链' : '已关闭 · 仍可发网盘') + '</span></label>';
+    }
+    (g.customs || []).forEach(function (v) {
+      var full = String(v.label || "");
+      var short = pmNdShort(full || ("定制版 " + (v.version_no || "")), 22);
+      opts += '<div class="pndopt"><label class="pndcl"><input type="checkbox" class="pmndck" data-kind="custom" data-bid="' + g.id +
+        '" data-vid="' + v.version_id + '" data-title="' + esc(g.title) + '" data-label="' + esc(full) + '">' +
+        '<span class="tag on">定制版</span><span class="pndlb">' + esc(short || ("版本 " + v.version_no)) + '</span></label>' +
+        (full.length > 22 ? '<details class="pndmore"><summary>展开完整备注</summary><div class="pndfull">' + esc(full) + '</div></details>' : '') +
+        '</div>';
+    });
+    return '<div class="pndbk" data-pndbk="' + g.id + '">' +
+      '<div class="pndbk-h"><b>《' + esc(g.title) + '》</b>' +
+        '<span class="sub" style="flex:1;min-width:0">' +
+          (g.normal ? '普通版 1' : '无普通版') + (g.customs.length ? (' · 定制版 ' + g.customs.length) : '') +
+        '</span>' +
+        '<button type="button" class="lnk" data-pndbkall="' + g.id + '">全选本书</button>' +
+      '</div>' +
+      '<div class="pndopts">' + opts + '</div></div>';
+  }).join("");
+  box.innerHTML = html;
+  pmNdSyncAll();
+}
+function pmNdSyncAll() {
+  var all = document.querySelectorAll("#pmNdBooks .pmndck");
+  var on = document.querySelectorAll("#pmNdBooks .pmndck:checked");
+  var ga = $("pmNdAll");
+  if (ga) { ga.checked = all.length > 0 && on.length === all.length; ga.indeterminate = on.length > 0 && on.length < all.length; }
+  Array.prototype.forEach.call(document.querySelectorAll("#pmNdBooks [data-pndbkall]"), function (b) {
+    var bid = b.getAttribute("data-pndbkall");
+    var cks = document.querySelectorAll('#pmNdBooks .pndbk[data-pndbk="' + bid + '"] .pmndck');
+    var c = 0; Array.prototype.forEach.call(cks, function (x) { if (x.checked) c++; });
+    b.textContent = (cks.length && c === cks.length) ? "取消本书" : "全选本书";
+  });
+  var n = document.querySelectorAll("#pmNdBooks .pmndck[data-kind='normal']:checked").length;
+  var m = document.querySelectorAll("#pmNdBooks .pmndck[data-kind='custom']:checked").length;
+  var sel = $("pmNdSel");
+  if (sel) sel.textContent = (n || m)
+    ? ("已选：" + (n ? ("普通版 " + n + " 本") : "") + (n && m ? " + " : "") + (m ? ("定制版 " + m + " 个") : ""))
+    : "默认都不勾：请勾选这次要发的版本（普通版 / 定制版）";
 }
 if ($("pmNdBooks")) $("pmNdBooks").onchange = function (e) {
   var t = e.target;
@@ -7536,6 +9586,17 @@ if ($("pmNdBooks")) $("pmNdBooks").onchange = function (e) {
   if (t.id === "pmNdAll") {
     Array.prototype.forEach.call(this.querySelectorAll(".pmndck"), function (c) { c.checked = t.checked; });
   }
+  pmNdSyncAll();
+};
+if ($("pmNdBooks")) $("pmNdBooks").onclick = function (e) {
+  var b = e.target && e.target.closest ? e.target.closest("[data-pndbkall]") : null;
+  if (!b) return;
+  var bid = b.getAttribute("data-pndbkall");
+  var cks = document.querySelectorAll('#pmNdBooks .pndbk[data-pndbk="' + bid + '"] .pmndck');
+  var allOn = cks.length > 0;
+  Array.prototype.forEach.call(cks, function (x) { if (!x.checked) allOn = false; });
+  Array.prototype.forEach.call(cks, function (x) { x.checked = !allOn; });
+  pmNdSyncAll();
 };
 if ($("pmNdLoad")) $("pmNdLoad").onclick = function () {
   var qq = ($("pmNdQQ").value || "").trim();
@@ -7562,7 +9623,7 @@ function pmNdRow(t) {
   if (t.state === "done" && t.url) extra = '<div class="sub" style="word-break:break-all">' + esc(t.url) + (t.pwd ? ("  提取码：" + esc(t.pwd)) : "") + '</div>';
   if (t.state === "failed" && t.err) extra = '<div class="bad" style="word-break:break-all">' + esc(t.err) + '</div>';
   return '<div style="padding:5px 0;border-bottom:1px dashed var(--line)"><div><b>' + esc(t.title) + '</b>' +
-    (t.kind === "custom" ? (' <span class="tag on">定制' + (t.label ? ("·" + esc(t.label)) : "") + '</span>') : '') +
+    (t.kind === "custom" ? (' <span class="tag on">定制' + (pmNdShort(t.label || "", 18) ? ("·" + esc(pmNdShort(t.label || "", 18))) : "") + '</span>') : '') +
     ' ' + st + '</div>' + extra + '</div>';
 }
 function pmNdDraw() {
@@ -7571,7 +9632,8 @@ function pmNdDraw() {
   var ready = PMND.tasks.filter(function (t) { return t.state === "done" && t.url; });
   var nl = String.fromCharCode(10);
   var parts = ready.map(function (t) {
-    var nm = t.title + (t.kind === "custom" ? ("（定制" + (t.label ? ("·" + t.label) : "") + "）") : "");
+    var lb = pmNdShort(t.label || "", 24);
+    var nm = t.title + (t.kind === "custom" ? ("（定制" + (lb ? ("·" + lb) : "") + "）") : "");
     return nm + nl + t.url + (t.pwd ? ("  提取码：" + t.pwd) : "");
   });
   var ta = $("pmNdList");
@@ -7685,22 +9747,44 @@ if ($("pmNdCopyAll")) $("pmNdCopyAll").onclick = function () {
   copyText(t, this);
 };
 
-/* ---------- 2026-12-19：联系人一次加多组（单人多选 / 粘贴书单批量） ---------- */
+/* ---------- 2026-12-19：联系人一次加多组（单人多选 / 粘贴书单批量） ----------
+ * 2026-12-26：分组勾选框改为常驻显示（不用先点“查看 TA 的分组”），
+ * 后者只负责把 TA 当前所在组预勾并标「已在」。 */
+var BG = { qq: "", inG: {}, sel: {} };
+function bgRenderChips() {
+  var box = $("bgChips"); if (!box) return;
+  var gs = CG.groups || [];
+  if (!gs.length) { box.innerHTML = '<span class="sub">还没有分组，先去「分组」建一个。</span>'; return; }
+  box.innerHTML = gs.map(function (g) {
+    var id = String(g.id);
+    var on = !!BG.sel[id];
+    var inG = !!BG.inG[id];
+    return '<label class="gchip' + (on ? " on" : "") + '">' +
+      '<input type="checkbox" class="bgck" value="' + g.id + '"' + (on ? " checked" : "") + '>' +
+      esc(g.name) + '<span class="sub">' + (g.members || 0) + ' 人</span>' +
+      (inG ? '<span class="tag on" style="font-size:10px">已在</span>' : '') + '</label>';
+  }).join("");
+  Array.prototype.forEach.call(box.querySelectorAll(".bgck"), function (c) {
+    c.onchange = function () {
+      if (c.checked) BG.sel[c.value] = 1; else delete BG.sel[c.value];
+      c.parentNode.classList.toggle("on", c.checked);
+    };
+  });
+}
 if ($("bgPick")) $("bgPick").onclick = function () {
   var qq = ($("bgQQ").value || "").trim();
   if (!/^\\d{5,12}$/.test(qq)) { toast("填 5~12 位 QQ 号", "err"); return; }
-  Promise.all([
-    api("/api/admin/groups"),
-    api("/api/admin/qq/books?qq=" + encodeURIComponent(qq)),
-  ]).then(function (rs) {
-    var gs = (rs[0].data || {}).groups || [];
-    var inG = ((rs[1].data || {}).groups || []).map(function (g) { return String(g.name); });
-    if ($("bgChips")) $("bgChips").innerHTML = gs.map(function (g) {
-      var on = inG.indexOf(String(g.name)) >= 0;
-      return '<label class="gchip' + (on ? " on" : "") + '"><input type="checkbox" class="bgck" value="' + g.id + '"' +
-        (on ? " checked" : "") + '> ' + esc(g.name) + '</label>';
-    }).join("") || '<span class="sub">还没有分组</span>';
-    if ($("bgOut")) $("bgOut").textContent = "QQ " + qq + " 已在：" + (inG.length ? inG.join("、") : "无");
+  api("/api/admin/qq/books?qq=" + encodeURIComponent(qq)).then(function (r) {
+    var d = r.data || {};
+    if (!d.ok) { toast(d.error || "查询失败", "err"); return; }
+    var inIds = {}, names = [];
+    (d.groups || []).forEach(function (g) { inIds[String(g.id)] = 1; names.push(String(g.name || "")); });
+    BG.qq = qq; BG.inG = inIds; BG.sel = {};
+    Object.keys(inIds).forEach(function (k) { BG.sel[k] = 1; });
+    bgRenderChips();
+    if ($("bgOut")) $("bgOut").textContent = "QQ " + qq +
+      (names.length ? " 已在：" + names.join("、") : " 还不在任何分组") +
+      "（已勾选 TA 当前所在组，可再勾其它组后点「加入勾选的分组」）";
   }, function () { toast("查询失败", "err"); });
 };
 if ($("bgAdd")) $("bgAdd").onclick = function () {
@@ -7724,13 +9808,29 @@ if ($("bgBatch")) $("bgBatch").onclick = function () {
   api("/api/admin/contacts/batch-groups", { method: "POST", body: { text: t } }).then(function (r) {
     var d = r.data || {};
     if (!d.ok) { toast(d.error || "失败", "err"); return; }
-    if ($("bgBatchOut")) $("bgBatchOut").innerHTML = (d.results || []).map(function (x) {
-      if (x.error) return '<div class="bad">' + esc(x.raw) + '：' + esc(x.error) + '</div>';
-      return '<div>' + esc(x.qq) + '：加入 ' + esc((x.added || []).join("、") || "（无新增）") +
-        ((x.already || []).length ? '；已在 ' + esc(x.already.join("、")) : '') +
-        ((x.missing || []).length ? '；<span class="bad">没找到分组：' + esc(x.missing.join("、")) + '</span>' : '') + '</div>';
-    }).join("");
-    toast("处理完成 " + (d.results || []).length + " 行", "ok");
+    var rs = d.results || [];
+    var okRows = rs.filter(function (x) { return !x.error; });
+    var people = okRows.filter(function (x) { return (x.added || []).length > 0; }).length;
+    var rels = okRows.reduce(function (a, x) { return a + (x.added || []).length; }, 0);
+    var alreadyN = okRows.reduce(function (a, x) { return a + (x.already || []).length; }, 0);
+    var badRows = rs.length - okRows.length;
+    var missAll = [];
+    okRows.forEach(function (x) {
+      (x.missing || []).forEach(function (m) { if (missAll.indexOf(m) < 0) missAll.push(m); });
+    });
+    var sum = "成功：新增 " + people + " 人 / " + rels + " 个组关系" +
+      (alreadyN ? "（另有 " + alreadyN + " 个已在组跳过）" : "") +
+      (badRows ? "；格式错误 " + badRows + " 行" : "") +
+      (missAll.length ? "；未匹配书名：" + missAll.join("、") : "；全部书名都匹配到分组");
+    if ($("bgBatchOut")) $("bgBatchOut").innerHTML =
+      '<div class="sub" style="font-weight:600;margin-bottom:4px">' + esc(sum) + '</div>' +
+      rs.map(function (x) {
+        if (x.error) return '<div class="bad">' + esc(x.raw) + '：' + esc(x.error) + '</div>';
+        return '<div>' + esc(x.qq) + '：加入 ' + esc((x.added || []).join("、") || "（无新增）") +
+          ((x.already || []).length ? '；已在 ' + esc(x.already.join("、")) : '') +
+          ((x.missing || []).length ? '；<span class="bad">没找到分组：' + esc(x.missing.join("、")) + '</span>' : '') + '</div>';
+      }).join("");
+    toast("成功新增 " + people + " 人 / " + rels + " 个组" + (missAll.length ? ("，未匹配书名 " + missAll.length + " 个") : ""), rels ? "ok" : "err");
   });
 };
 
@@ -8000,10 +10100,20 @@ function ndSelIds() {
     document.querySelectorAll('#ndList .ndck:checked'),
     function (c) { return c.getAttribute("data-ndck"); });
 }
+var ND_POLL_TIMER = null, ND_POLL_N = 0;
+function ndSchedulePoll(hasDeleting) {
+  if (!hasDeleting) { ND_POLL_N = 0; return; }
+  if (ND_POLL_TIMER || ND_POLL_N >= 20) return;
+  ND_POLL_N++;
+  ND_POLL_TIMER = setTimeout(function () { ND_POLL_TIMER = null; loadNetdiskShares(); }, 2200);
+}
 function ndSelCount() {
-  var n = ndSelIds().length;
+  var cks = document.querySelectorAll("#ndList .ndck");
+  var n = 0; Array.prototype.forEach.call(cks, function (c) { if (c.checked) n++; });
   if ($("ndSelN")) $("ndSelN").textContent = "已选 " + n + " 条";
   if ($("ndDelSel")) $("ndDelSel").disabled = !n;
+  var all = $("ndAll");
+  if (all) { all.checked = !!(cks.length && n === cks.length); all.indeterminate = !!(n && n < cks.length); }
 }
 function ndDelMany(ids, label) {
   if (!ids.length) { toast("先勾选要删除的链接", "err"); return; }
@@ -8041,36 +10151,57 @@ function loadNetdiskShares() {
     if (bar) bar.classList.remove("hide");
     if ($("ndAll")) $("ndAll").checked = false;
     var now = new Date().toISOString().slice(0, 19).replace("T", " ");
-    box.innerHTML = list.map(function (x) {
-      var st = x.status === "ready" ? '<span class="tag on">可用</span>'
-             : x.status === "failed" ? '<span class="tag bad">失败</span>'
-             : x.status === "deleting" ? '<span class="tag off">删除中</span>'
-             : '<span class="tag off">生成中</span>';
-      var vs = x.versions || [];
-      var exp = x.expires_bj || ndBj(x.expires_at);
-      var expired = x.status === "ready" && x.expires_at && String(x.expires_at) <= now;
-      var expTxt = exp ? ("到期 " + exp + (expired ? "（已过期）" : "") + " 北京时间") : "";
-      /* 一个链接 = 「书 + QQ」目录（含全部当前版本），复制按钮只有一个 */
-      var versBtns = "";
-      if (x.share_url) {
-        versBtns = '<button class="mini" data-ndcopy="' +
-          esc(String(x.share_url) + (x.share_pwd ? ("  提取码：" + x.share_pwd) : "")) +
-          '" title="' + esc(vs.map(function (v) { return v.filename || ""; }).filter(Boolean).join(" / ")) +
-          '">复制链接</button>';
-      }
-      return '<div class="cr"><div class="cr-top">' +
-        '<input type="checkbox" class="ndck" data-ndck="' + esc(x.id) + '">' +
-        '<b>' + esc(x.qq) + '</b>' + st +
-        (x.kind === 'custom' ? ('<span class="tag on">定制' + (x.version_label ? ('·' + esc(x.version_label)) : '') + '</span>') : '') +
-        '<span class="sub">' + esc(x.book_title || ("书 " + x.book_id)) + ' · ' + esc(x.filename || "") +
-        (vs.length > 1 ? (' · ' + vs.length + ' 个版本') : '') + '</span>' +
-        '<span class="use">' + esc(expTxt) + '</span></div>' +
-        '<div class="cr-bot">' + versBtns +
-        '<button class="mini bad" data-nddel="' + esc(x.id) + '">删除（含网盘文件）</button>' +
-        (x.error ? '<span class="sub bad">' + esc(x.error) + '</span>' : '') +
-        '</div></div>';
+    /* 2026-12-26：按「书 + QQ」聚合（一个目录=一张卡），卡内普通版/定制版分行；
+     * 长定制标签省略 + 可展开完整备注；行内只留 勾选 / 复制 / 删除。 */
+    var groups = [], gmap = {};
+    list.forEach(function (x) {
+      var k = String(x.book_id) + "|" + String(x.qq);
+      var g = gmap[k];
+      if (!g) { g = { key: k, book_title: x.book_title || ("书 " + x.book_id), qq: x.qq, rows: [] }; gmap[k] = g; groups.push(g); }
+      g.rows.push(x);
+    });
+    box.innerHTML = groups.map(function (g) {
+      var rows = g.rows.map(function (x) {
+        var st = x.status === "ready" ? '<span class="tag on">可用</span>'
+               : x.status === "failed" ? '<span class="tag bad">失败</span>'
+               : x.status === "deleting" ? '<span class="tag off">删除中</span>'
+               : '<span class="tag off">生成中</span>';
+        var exp = x.expires_bj || ndBj(x.expires_at);
+        var expired = x.status === "ready" && x.expires_at && String(x.expires_at) <= now;
+        var expTxt = exp ? ("到期 " + exp + (expired ? "（已过期）" : "") + " 北京") : "";
+        var fullLabel = String(x.version_label || "");
+        var shortLabel = fullLabel ? pmNdShort(fullLabel, 20) : "";
+        var copyBtn = x.share_url
+          ? ('<button class="mini" data-ndcopy="' + esc(String(x.share_url) + (x.share_pwd ? ("  提取码：" + x.share_pwd) : "")) +
+             '" title="' + esc((x.versions || []).map(function (v) { return v.filename || ""; }).filter(Boolean).join(" / ")) + '">复制</button>')
+          : "";
+        var rowHtml = '<div class="pndopt" style="flex-wrap:wrap;border-top:1px dashed var(--line);padding:7px 0">' +
+          '<input type="checkbox" class="ndck" data-ndck="' + esc(x.id) + '" style="flex:0 0 auto">' +
+          '<span class="tag ' + (x.kind === "custom" ? "on" : "") + '">' + (x.kind === "custom" ? "定制版" : "普通版") + '</span>' +
+          (x.kind === "custom" ? st : "") +
+          '<span class="sub" style="flex:1 1 auto;min-width:0;overflow-wrap:anywhere">' +
+            esc(shortLabel || (x.filename || "当前版本")) + (expTxt ? (" · " + esc(expTxt)) : "") + '</span>' +
+          copyBtn +
+          '<button class="mini bad" data-nddel="' + esc(x.id) + '">删除</button>' +
+          '</div>';
+        if (x.kind === "custom" && fullLabel.length > 20) {
+          rowHtml += '<details class="pndmore" style="padding-left:0;margin:-4px 0 4px"><summary>展开完整备注</summary>' +
+            '<div class="pndfull">' + esc(fullLabel) + '</div></details>';
+        }
+        if (x.status === "failed" && x.error) {
+          rowHtml += '<div class="sub bad" style="padding-bottom:4px">' + esc(x.error) + '</div>';
+        }
+        return rowHtml;
+      }).join("");
+      return '<div class="pndbk" style="margin-bottom:8px">' +
+        '<div class="pndbk-h"><b>' + esc(g.qq) + '</b>' +
+        '<span class="sub" style="flex:1;min-width:0;overflow-wrap:anywhere">《' + esc(g.book_title) + '》</span>' +
+        '<span class="tag">' + g.rows.length + ' 条</span></div>' +
+        '<div class="pndopts">' + rows + '</div></div>';
     }).join("");
     ndSelCount();
+    /* 2026-12-26：有"删除中"的链接时自动轮询刷新，直到后台删完从列表消失（不用手点刷新） */
+    ndSchedulePoll(list.some(function (x) { return x.status === "deleting"; }));
   });
 }
 
@@ -8098,7 +10229,8 @@ if ($("ndList")) $("ndList").onclick = function (e) {
       .then(function (r) {
         var d = r.data || {};
         if (!d.ok) { toast(d.error || "删除失败", "err"); return; }
-        toast(d.status === "deleting" ? "正在删除网盘文件…" : "已删除", "ok");
+        toast(d.status === "deleting" ? "正在删除网盘文件，列表会自动刷新…" : "已删除", "ok");
+        ND_POLL_N = 0; if (ND_POLL_TIMER) { clearTimeout(ND_POLL_TIMER); ND_POLL_TIMER = null; }
         loadNetdiskShares();
       });
   }
@@ -8984,6 +11116,14 @@ function homePage(opt) {
     <button class="btn ghost hide" id="otpBtn" type="button">发送领取码到 QQ 邮箱</button>
     <div class="sub hide" id="otpHint" aria-live="polite"></div>
     <button class="btn" id="go">领取</button>
+    <button type="button" class="btn ghost" id="rgToggle" style="background:#eef1f6;border:0;border-radius:12px;padding:12px;width:100%;margin-top:10px;font-size:14px;color:#2b2b30">已有重新生成的领取码？点这里输入</button>
+    <div id="rgPanel" class="hide" style="margin-top:10px">
+      <label class="fld"><span>重新生成的 6 位领取码</span>
+        <input id="rgCode" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="请输入邮件里的 6 位领取码">
+      </label>
+      <button type="button" class="btn" id="rgGo" style="background:#0a8f4a">用重新生成的领取码下载</button>
+      <div id="rgOut" class="sub" style="margin-top:8px;line-height:1.6"></div>
+    </div>
     <div id="out" aria-live="polite"></div>
     <div id="pageToast" class="hide" role="status" aria-live="polite"
          style="margin-top:10px;border-radius:12px;padding:10px 12px;font-size:13px;line-height:1.6"></div>
@@ -9589,6 +11729,12 @@ var OPT = ${optJson};
     }
     /* 成品必须先由管理员批量打好（2026-11-26 架构修正）：
      * 没成品就说明"还没打标"，给出可执行的话，绝不在这里等。 */
+    if (String(d.code || "") === "REGEN_REQUIRED") {
+      out.className = "";
+      out.textContent = d.message || d.error || "成品已清理，正在重新生成，预计需要几分钟，可以直接退出页面，生成完成后邮件通知，请留意邮箱信息。";
+      if (d.task_id) pollRegen(d.task_id, ($("qq").value || "").replace(/\s/g, ""));
+      return;
+    }
     if (r.status === 409 && String(d.code || "") === "NOT_READY") {
       out.className = "bad";
       out.textContent = d.error || "这本书还没生成好，请联系发放人";
@@ -9696,6 +11842,55 @@ var OPT = ${optJson};
       if (e.key === "Enter") { e.preventDefault(); if ($("go")) $("go").click(); }
     });
   });
+  var REGEN_POLL = 0, REGEN_GRANT = "", REGEN_TASK = "";
+  function pollRegen(taskId, qq) {
+    if (!taskId || !qq) return;
+    if (REGEN_POLL) clearInterval(REGEN_POLL);
+    var tries = 0;
+    REGEN_POLL = setInterval(function () {
+      tries++;
+      if (tries > 60) { clearInterval(REGEN_POLL); REGEN_POLL = 0; return; }
+      getJSON("/api/regen/status?task_id=" + encodeURIComponent(taskId) + "&qq=" + encodeURIComponent(qq)).then(function (r) {
+        var d = r.data || {};
+        if (!d.ok) return;
+        if (d.status === "done") {
+          clearInterval(REGEN_POLL); REGEN_POLL = 0;
+          if ($("out")) { $("out").className = "ok"; $("out").textContent = d.message || "已重新生成完成，请留意 QQ 邮箱里的领取码。"; }
+        } else if (d.status === "failed") {
+          clearInterval(REGEN_POLL); REGEN_POLL = 0;
+          if ($("out")) { $("out").className = "bad"; $("out").textContent = d.message || "重生成遇到问题，请联系发放人。"; }
+        }
+      });
+    }, 5000);
+  }
+  if ($("rgToggle")) $("rgToggle").onclick = function () {
+    var p = $("rgPanel"); if (p) p.classList.toggle("hide");
+  };
+  if ($("rgGo")) $("rgGo").onclick = function () {
+    var qq = ($("qq").value || "").replace(/\s/g, "");
+    var code = ($("rgCode").value || "").replace(/\D/g, "");
+    var out = $("rgOut");
+    if (!/^[0-9]{5,12}$/.test(qq)) { if (out) { out.className = "bad"; out.textContent = "请先在上方填写 5~12 位 QQ 号"; } return; }
+    if (!/^[0-9]{6}$/.test(code)) { if (out) { out.className = "bad"; out.textContent = "请输入 6 位领取码"; } return; }
+    if (out) { out.className = ""; out.textContent = "正在验证…"; }
+    $("rgGo").disabled = true;
+    postJSON("/api/regen/verify", { qq: qq, book_id: BOOK.id || 1, code: code }).then(function (r) {
+      var d = r.data || {};
+      if (!(r.status === 200 && d.ok && d.regen_grant)) {
+        $("rgGo").disabled = false;
+        if (out) { out.className = "bad"; out.textContent = d.error || "领取码不对或已失效"; }
+        return;
+      }
+      REGEN_GRANT = d.regen_grant; REGEN_TASK = d.task_id;
+      if (out) { out.className = "ok"; out.textContent = "验证通过，正在查询…"; }
+      getJSON("/api/claim?qq=" + encodeURIComponent(qq) + "&book_id=" + (BOOK.id || 1) +
+              "&regen_grant=" + encodeURIComponent(d.regen_grant) +
+              "&regen_task=" + encodeURIComponent(d.task_id)).then(function (rr) {
+        $("rgGo").disabled = false;
+        renderClaim(rr);
+      });
+    });
+  };
   $("go").onclick = function () {
     if (CLAIMING) return;
     var qq = ($("qq").value || "").replace(/\s/g, "");
@@ -9967,7 +12162,12 @@ export default {
         || (isAdminHost && p === "/"))) {
       if (isAdminHost || (p === "/admin" && isDevHost)) {
         return new Response(ADMIN_HTML, {
-          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+            /* 封面/预览图来自 PUBLIC_BASE（与管理员子域不同源）或管理员填的外链；
+             * 默认 img-src 'self' 会把它们全部拦掉（线上书单管理「封面/预览图都不见了」根因） */
+            "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; " +
+              "style-src 'self' 'unsafe-inline'; img-src * data: blob:; connect-src 'self'; " +
+              "frame-ancestors 'self'; base-uri 'self'" },
         });
       }
       if (p === "/admin") {
@@ -9977,13 +12177,26 @@ export default {
     }
 
     if (p === "/api/admin/login" && req.method === "POST") {
+      /* 2026-12-26：登录失败限频（按 IP，10 分钟窗口最多 6 次）——防爆破；
+       * 上限不阻断正常输错一两次，成功登录立即清零。 */
+      const lip = String(req.headers.get("CF-Connecting-IP") || "").split(",")[0].trim();
+      const lfKey = "lf:" + (lip || "unknown");
+      let lfN = 0;
+      if (env.KV) { try { lfN = Number(await env.KV.get(lfKey) || 0); } catch (_) { lfN = 0; } }
+      if (lfN >= 6) {
+        await auditLog(env, "login_blocked", lip || "unknown", "fails=" + lfN, req, 1);
+        return j({ ok: false, error: "尝试次数过多，请 10 分钟后再试" }, 429, origin);
+      }
       let pw = "";
       try { pw = String((await req.json()).password || ""); } catch (_) { /* 空 body */ }
       const v = await verifyPassword(env, pw);
       if (!v.ok) {
-        // 不做失败锁定：锁定反而给了别人"打满你账号"的武器
+        if (env.KV) { try { await env.KV.put(lfKey, String(lfN + 1), { expirationTtl: 600 }); } catch (_) { /* 忽略 */ } }
+        await auditLog(env, "login_fail", lip || "unknown", "fails=" + (lfN + 1), req, 1);
         return j({ ok: false, error: "口令不对" }, 401, origin);
       }
+      if (env.KV) { try { await env.KV.delete(lfKey); } catch (_) { /* 忽略 */ } }
+      await auditLog(env, "login_ok", lip || "unknown", "", req, 1);
       // 首次登录（库里还没 hash）：立刻把初始口令落库，之后只认库
       let ver = v.ver;
       if (v.boot) {
@@ -10273,8 +12486,9 @@ export default {
         }
 
         if (p === "/api/admin/books" && req.method === "GET") {
+          try { await oldVersionPurge(env); } catch (_) { /* 换版后的旧版成品顺带清对象，保留台账 */ }
           const rows = rowsToObjs(await sql(env,
-            `SELECT id,title,size,created_at,mode,share_status,share_open_at,share_close_at,share_note,share_scope,link_ttl,claim_mode,
+            `SELECT id,title,size,created_at,mode,share_status,share_open_at,share_close_at,share_note,share_scope,link_ttl,claim_mode,archive_mode,archive_n_days,
                     (share_status='open'
                      AND (share_open_at  IS NULL OR share_open_at  <= datetime('now'))
                      AND (share_close_at IS NULL OR share_close_at >  datetime('now'))
@@ -10306,7 +12520,7 @@ export default {
               code_count: nMap[String(r.id)] || 0,
               scope,                                  // {groups:[],qqs:[]} 或 null(=不限制)
             };
-          }) }, 200, origin);
+          }), archive: await archCfg(env) }, 200, origin);
         }
 
         /* 新建书（先建壳，再上传母本） */
@@ -10448,6 +12662,7 @@ export default {
           }
           try { if (v.r2_key) await env.BUCKET.delete(v.r2_key); } catch (_) { /* 对象可能已不存在 */ }
           try { await recomputeUsage(env, { force: true }); } catch (_) { /* 不影响结果 */ }
+          await auditLog(env, "version.delete", vid, "book=" + v.book_id + " promoted=" + (promoted || 0), req, adminId);
           return j({ ok: true, deleted: vid, promoted, message: "已删除该版本" }, 200, origin);
         }
 
@@ -10471,7 +12686,8 @@ export default {
               return j({ ok: false, error: "这本书还没有当前普通版本，先把一个普通版本恢复为当前，再恢复定制版" }, 409, origin);
             }
             await sql(env, "UPDATE book_versions SET is_current=1 WHERE id=?", [vid]);
-            return j({ ok: true, restored: vid, kind }, 200, origin);
+            await auditLog(env, "version.restore", vid, "book=" + v.book_id + " kind=" + kind, req, adminId);
+          return j({ ok: true, restored: vid, kind }, 200, origin);
           }
           if (kind === "revision") {
             await sqlMany(env, [
@@ -10490,6 +12706,7 @@ export default {
                 [curN[0].r2_key, Number(curN[0].size || 0), curN.length > 1 ? "multi" : "single", v.book_id]);
             }
           }
+          await auditLog(env, "version.restore", vid, "book=" + v.book_id + " kind=" + kind, req, adminId);
           return j({ ok: true, restored: vid, kind }, 200, origin);
         }
 
@@ -10963,6 +13180,8 @@ export default {
               covered += sqqs.filter((x) => !inG.has(String(x))).length;
             }
           }
+          await auditLog(env, "share.scope", bookId,
+            "groups=" + gids.length + " qqs=" + sqqs.length + " only_marked=" + (onlyMarked ? 1 : 0), req, adminId);
           return j({ ok: true, book: chk,
                      scope: val ? JSON.parse(val) : null, covered }, 200, origin);
         }
@@ -11108,6 +13327,9 @@ export default {
               ...r,
               uses: usedTotal,
               left_min: minLeft,
+              left_sum: minLeft,
+              cap: maxU * Math.max(1, totalVer),
+              ver_counts: [],
               books,
               ready: readyVer > 0,
               ready_versions: readyVer,
@@ -11253,6 +13475,46 @@ export default {
             });
             /* 有码的在前，未发码的在后 */
             list.sort((a, b) => (a.no_code ? 1 : 0) - (b.no_code ? 1 : 0));
+            /* 2026-12-26：按版本明细 + 总剩余（分母 = 每版上限 × 当前普通版本数），
+             * 与 ② 领取人同一个口径；前端显示总次数并可用 ▾ 展开每本分别下载次数。 */
+            const qqAll = list.map((x) => String(x.qq));
+            const cidOf = new Map();
+            if (qqAll.length) {
+              const cm2 = rowsToObjs(await sql(env,
+                `SELECT id, qq FROM claim_codes WHERE admin_id=? AND qq IN (${qqAll.map(() => "?").join(",")}) ORDER BY id DESC`,
+                [adminId, ...qqAll]));
+              for (const r of cm2) if (!cidOf.has(String(r.qq))) cidOf.set(String(r.qq), Number(r.id));
+            }
+            const cids2 = [...new Set(cidOf.values())];
+            const use2 = new Map();
+            if (cids2.length) {
+              const ur = rowsToObjs(await sql(env,
+                `SELECT code_id, version_id, uses FROM code_uses WHERE code_id IN (${cids2.map(() => "?").join(",")})`,
+                cids2));
+              for (const u of ur) use2.set(Number(u.code_id) + "|" + Number(u.version_id), Number(u.uses || 0));
+            }
+            const versCur = rowsToObjs(await sql(env,
+              `SELECT id, label, filename, version_no FROM book_versions
+                WHERE book_id=? AND is_current=1 AND kind<>'custom' ORDER BY version_no, id`,
+              [Number(scopeBook.id)]));
+            list.forEach((x) => {
+              const maxU = Number(x.max_uses || 5);
+              const cid = cidOf.get(String(x.qq));
+              const det = versCur.map((v) => {
+                const used = cid ? (use2.get(cid + "|" + Number(v.id)) || 0) : 0;
+                return { id: Number(v.id), name: versionShowName(v), used, max: maxU, left: Math.max(0, maxU - used) };
+              });
+              if (det.length) {
+                x.ver_counts = det;
+                x.cap = maxU * det.length;
+                x.left_sum = det.reduce((a, d) => a + d.left, 0);
+                x.left_min = Math.min.apply(null, det.map((d) => d.left));
+              } else {
+                x.ver_counts = [];
+                x.cap = maxU;
+                x.left_sum = x.left_min;
+              }
+            });
           }
           /* 2026-12-19 测试报告 P2-3：scopeBook 但书无范围（scopeQQs=null）时 list 被 LIMIT 300 截断，
            * total 若取 list.length 就永远显示"共 300"。只有"按书且有明确范围"才是完整名单。 */
@@ -11843,11 +14105,37 @@ export default {
             { q: "SELECT * FROM catalog_links WHERE admin_id=? ORDER BY created_at DESC, id DESC", args: [adminId] },
             { q: "SELECT id, title FROM books WHERE admin_id=? ORDER BY id", args: [adminId] },
           ]);
-          const items = rowsToObjs(rs[0]).map(catOut);
+          /* 2026-12-26：缺封面的条目自动从母本提取（最多补 8 条），不用人工点 */
+          let autoCover = 0;
+          for (const it of rowsToObjs(rs[0])) {
+            if (autoCover >= 8) break;
+            if (it.cover_url || !it.book_id) continue;
+            try {
+              const u = await ensureBookCover(env, adminId, Number(it.book_id));
+              if (u) {
+                await sql(env, "UPDATE catalog_items SET cover_url=?, updated_at=datetime('now') WHERE id=? AND admin_id=?",
+                  [u, it.id, adminId]);
+                it.cover_url = u; autoCover++;
+              }
+            } catch (_) { /* 单条失败不影响列表 */ }
+          }
+          const items = rowsToObjs(rs[0]).map((r) => {
+            const o = catOut(r);
+            if (o.cover_url) o.cover_thumb = thumbUrlOf(o.cover_url);
+            return o;
+          });
           const bundles = rowsToObjs(rs[1]).map(catBundleOut);
           const links = rowsToObjs(rs[2]).map((l) => catLinkOut(l, env.PUBLIC_BASE));
           const books = rowsToObjs(rs[3]).map((b) => ({ id: Number(b.id), title: String(b.title || "") }));
-          return j({ ok: true, items, bundles, links, books }, 200, origin);
+          /* 已生成缩略图的封面名（缩略图由管理端浏览器用 canvas 压缩后上传，~30KB/张） */
+          /* 2026-12-26：缩略图统一 WebP（历史 JPEG 缩略图已一次性重生成覆盖）。
+           * 这里只 LIST 一次，不逐个 HEAD（14 个 HEAD 会把书单列表拖慢几秒）。 */
+          let thumbs = [];
+          try {
+            const ls = await env.BUCKET.list({ prefix: "covers/t-", limit: 1000 });
+            thumbs = (ls.objects || []).map((o) => String(o.key).replace(/^covers\/t-/, ""));
+          } catch (_) { /* 列不出来就交给前端按缺失处理 */ }
+          return j({ ok: true, items, bundles, links, books, thumbs }, 200, origin);
         }
 
         if (p === "/api/admin/catalog/items" && req.method === "POST") {
@@ -11887,6 +14175,86 @@ export default {
             } catch (_) { /* 提取失败不影响添加 */ }
           }
           return j({ ok: true, item: catOut(row) }, 200, origin);
+        }
+
+        /* 2026-12-26：写入封面缩略图（管理端 canvas 生成 dataURL → R2 covers/t-<name>） */
+        if (p === "/api/admin/catalog/thumb" && req.method === "POST") {
+          await ensureCatalog(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const name = String(b.name || "");
+          const data = String(b.data || "");
+          if (!/^(book-[0-9]{1,12}|p-[a-f0-9]{8,40})$/.test(name)) {
+            return j({ ok: false, error: "bad name" }, 400, origin);
+          }
+          const m = data.match(/^data:image\/(jpe?g|png|webp);base64,(.+)$/i);
+          if (!m) return j({ ok: false, error: "只支持 jpg/png/webp" }, 400, origin);
+          let bin;
+          try { bin = Uint8Array.from(atob(m[2]), (ch) => ch.charCodeAt(0)); }
+          catch (_) { return j({ ok: false, error: "图片解析失败" }, 400, origin); }
+          if (bin.length > 400 * 1024) return j({ ok: false, error: "缩略图过大" }, 413, origin);
+          await env.BUCKET.put("covers/t-" + name, bin,
+            { httpMetadata: { contentType: "image/" + (m[1].toLowerCase() === "jpg" ? "jpeg" : m[1].toLowerCase()) } });
+          return j({ ok: true, name, size: bin.length }, 200, origin);
+        }
+
+        /* 封面巡检：缺封面 / 对象丢失 → 自动从母本补；仍补不上的列出来 */
+        if (p === "/api/admin/catalog/cover-health" && req.method === "POST") {
+          await ensureCatalog(env);
+          const r = await catalogCoverHealth(env, adminId);
+          await auditLog(env, "cover.health", "catalog",
+            "healthy=" + r.healthy + " fixed=" + r.fixed + " no_cover=" + r.no_cover.length + " broken=" + r.broken.length, req, adminId);
+          return j({ ok: true, ...r }, 200, origin);
+        }
+
+        /* ---------- 2026-12-26 P0-1：备份（数据库快照 → R2 backups/） ---------- */
+        if (p === "/api/admin/backup" && req.method === "GET") {
+          try {
+            const r = await backupList(env);
+            return j({ ok: true, ...r }, 200, origin);
+          } catch (e) {
+            return j({ ok: false, error: String(e && e.message || e) }, 500, origin);
+          }
+        }
+        if (p === "/api/admin/backup/run" && req.method === "POST") {
+          try {
+            const meta = await runBackup(env, "manual");
+            await auditLog(env, "backup.run", meta.key, "bytes=" + meta.bytes + " tables=" + meta.tables, req, adminId);
+            return j({ ok: true, ...meta }, 200, origin);
+          } catch (e) {
+            return j({ ok: false, error: String(e && e.message || e) }, 500, origin);
+          }
+        }
+        if (p === "/api/admin/backup/file" && req.method === "GET") {
+          const key = String(url.searchParams.get("key") || "");
+          if (!/^backups\/db-[0-9]{14}\.json(?:\.enc)?$/.test(key)) return j({ ok: false, error: "bad key" }, 400, origin);
+          const obj = await env.BUCKET.get(key);
+          if (!obj) return j({ ok: false, error: "备份不存在" }, 404, origin);
+          const enc = /\.enc$/.test(key);
+          return new Response(obj.body, { status: 200, headers: {
+            "Content-Type": enc ? "application/octet-stream" : "application/json; charset=utf-8",
+            "Content-Disposition": 'attachment; filename="' + key.split("/").pop() + '"',
+            "Cache-Control": "no-store" } });
+        }
+
+        /* 2026-12-26 P0-2：操作审计列表 */
+        if (p === "/api/admin/audit" && req.method === "GET") {
+          await ensureOps(env);
+          const lim = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 100));
+          const q = String(url.searchParams.get("q") || "").trim();
+          let rows;
+          if (q) {
+            const like = "%" + q + "%";
+            rows = rowsToObjs(await sql(env,
+              "SELECT * FROM audit_logs WHERE action LIKE ? OR target LIKE ? OR detail LIKE ? ORDER BY id DESC LIMIT " + lim,
+              [like, like, like]));
+          } else {
+            rows = rowsToObjs(await sql(env, "SELECT * FROM audit_logs ORDER BY id DESC LIMIT " + lim));
+          }
+          return j({ ok: true, logs: rows.map((r) => ({
+            id: Number(r.id), action: String(r.action || ""), target: String(r.target || ""),
+            detail: String(r.detail || ""), ip: String(r.ip || ""), created_at: String(r.created_at || ""),
+          })) }, 200, origin);
         }
 
         /* 上传封面/预览图（base64 dataURL → R2 covers/p-<hex> → /c/<name>） */
@@ -11974,6 +14342,7 @@ export default {
               [op === "on" ? 1 : 0, adminId, ...ids]);
           } else if (op === "del") {
             await sql(env, `DELETE FROM catalog_items WHERE admin_id=? AND id IN (${ph})`, [adminId, ...ids]);
+            await auditLog(env, "catalog.batch_del", ids.slice(0, 10).join(","), "n=" + ids.length, req, adminId);
           } else return j({ ok: false, error: "未知操作" }, 400, origin);
           return j({ ok: true, n: ids.length }, 200, origin);
         }
@@ -12354,6 +14723,7 @@ export default {
             fixes.push({ q: "DELETE FROM group_members WHERE group_id=?", args: [id] });
             fixes.push({ q: "DELETE FROM groups WHERE id=? AND admin_id=?", args: [id, adminId] });
             await sqlMany(env, fixes);
+            await auditLog(env, "group.delete", id, "cleaned=" + cleaned + " locked=" + locked, req, adminId);
             return j({ ok: true, cleaned, locked }, 200, origin);
           }
           let b = {};
@@ -12510,6 +14880,8 @@ export default {
           }
           const afterN = Number(rowsToObjs(await sql(env,
             "SELECT COUNT(*) AS n FROM blocklist WHERE admin_id=?", [adminId]))[0]?.n || 0);
+          await auditLog(env, "blocklist.add", qqs.slice(0, 8).join(","),
+            "n=" + qqs.length + " reason=" + reason, req, adminId);
           return j({ ok: true, added: afterN - beforeN, total: afterN,
                      purged, freed_bytes: freed }, 200, origin);
         }
@@ -12524,32 +14896,51 @@ export default {
             "SELECT qq FROM blocklist WHERE admin_id=? LIMIT 500", [adminId]));
           const qqs = rows.map((x) => String(x.qq)).filter((x) => /^\d{5,12}$/.test(x));
           if (!qqs.length) return j({ ok: true, purged: 0, freed_bytes: 0 }, 200, origin);
-          const ph = qqs.map(() => "?").join(",");
-          const fs = rowsToObjs(await sql(env,
-            `SELECT r2_key,size FROM files WHERE admin_id=? AND qq IN (${ph})`,
-            [adminId, ...qqs]));
-          const keys = fs.map((f) => f.r2_key).filter(Boolean);
-          const freed = fs.reduce((a, f) => a + Number(f.size || 0), 0);
-          for (let i = 0; i < keys.length; i += 1000) {
-            await env.BUCKET.delete(keys.slice(i, i + 1000));
-          }
-          if (keys.length) {
-            await sqlMany(env, [
-              { q: `DELETE FROM files WHERE admin_id=? AND qq IN (${ph})`,
-                args: [adminId, ...qqs] },
-              { q: `UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-?)
-                     WHERE id=1`, args: [freed, keys.length] },
-            ]);
-          }
-          return j({ ok: true, people: qqs.length, purged: keys.length,
-                     freed_bytes: freed }, 200, origin);
+          /* 2026-12-30：黑名单拉黑即直接清（R2 + B2），保留 files 台账（溯源/对账），
+           * 不再 DELETE files 行；被清对象在 file_archive 记 purged + blocklist。 */
+          const r = await blocklistPurgeAll(env, adminId, qqs);
+          await auditLog(env, "blocklist.purge", "blocklist",
+            "people=" + r.people + " files=" + r.purged + " freed=" + r.freed + (r.failed ? " failed=" + r.failed : ""),
+            req, adminId);
+          return j({ ok: r.ok, people: r.people, purged: r.purged,
+                     freed_bytes: r.freed, failed: r.failed || 0 }, 200, origin);
+        }
+
+        /* 修改黑名单备注/原因（2026-12-26） */
+        if (p.startsWith("/api/admin/blocklist/") && req.method === "PATCH") {
+          const id = Number(p.split("/").pop());
+          if (!id) return j({ ok: false, error: "bad id" }, 400, origin);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const reason = String(b.reason == null ? "" : b.reason).trim().slice(0, 100);
+          await sql(env, "UPDATE blocklist SET reason=? WHERE id=? AND admin_id=?", [reason, id, adminId]);
+          await auditLog(env, "blocklist.edit", id, "reason=" + reason, req, adminId);
+          return j({ ok: true, id, reason }, 200, origin);
         }
 
         if (p.startsWith("/api/admin/blocklist/") && req.method === "DELETE") {
           const id = Number(p.split("/").pop());
           if (!id) return j({ ok: false, error: "bad id" }, 400, origin);
           await sql(env, "DELETE FROM blocklist WHERE id=? AND admin_id=?", [id, adminId]);
+          await auditLog(env, "blocklist.unban", id, "", req, adminId);
           return j({ ok: true }, 200, origin);
+        }
+
+        /* 联系人矩阵导出（2026-12-26）：一次回全部分组 + 成员关系，前端按组列打勾 */
+        if (p === "/api/admin/contacts/matrix" && req.method === "GET") {
+          const gs = rowsToObjs(await sql(env,
+            "SELECT id, name FROM groups WHERE admin_id=? ORDER BY sort, id", [adminId]));
+          const mem = rowsToObjs(await sql(env,
+            `SELECT gm.group_id, r.qq, r.note FROM group_members gm
+               JOIN recipients r ON r.id = gm.recipient_id
+               JOIN groups g ON g.id = gm.group_id AND g.admin_id = ?
+              WHERE r.admin_id=?`, [adminId, adminId]));
+          return j({
+            ok: true,
+            groups: gs.map((g) => ({ id: Number(g.id), name: String(g.name || "") })),
+            members: mem.map((m) => ({ group_id: Number(m.group_id),
+              qq: String(m.qq || ""), note: String(m.note || "") })),
+          }, 200, origin);
         }
 
         /* ---------- 领取人名单（全局名单，按人一条） ----------
@@ -12633,13 +15024,56 @@ export default {
             `SELECT DISTINCT qq FROM files WHERE admin_id=? AND book_id=?`,
             [adminId, bookId])).map((r) => String(r.qq)) : []);
 
-          /* 每个码的最紧剩余（与码表同口径：max_uses 是每版本上限） */
+          /* 每个码的最紧剩余。2026-12-26：与 ④ 码表 buildGlobal 同口径 ——
+           * 只统计当前普通版本文件对应的 code_uses（旧版/已清理成品/定制版不参与），
+           * 否则 ② 显示"剩 3 次"、④ 显示"4/5"，两边对不上。 */
           const left = new Map(rowsToObjs(await sql(env,
             `SELECT cc.qq, MIN(cc.max_uses - IFNULL(u.uses,0)) AS min_left
                FROM claim_codes cc
-               LEFT JOIN code_uses u ON u.code_id=cc.id
+               LEFT JOIN files f ON f.qq=cc.qq AND f.admin_id=cc.admin_id
+               LEFT JOIN book_versions bv ON bv.id=f.version_id
+                    AND bv.is_current=1 AND bv.kind<>'custom'
+               LEFT JOIN code_uses u ON u.code_id=cc.id AND u.version_id=f.version_id
               WHERE cc.admin_id=? AND cc.status='active'
+                AND (f.id IS NULL OR bv.id IS NOT NULL)
               GROUP BY cc.qq`, [adminId])).map((r) => [String(r.qq), Number(r.min_left)]));
+
+          /* 2026-12-26：按版本明细（与④码表同口径）；分母 = 每版上限 × 当前普通版本数。
+           * ②/④ 都显示总剩余（如 2 个版本 = 10），右侧 ▾ 展开每本分别次数。 */
+          let vDetMap = new Map(), vBook = [], vN = 0;
+          if (bookId) {
+            vBook = rowsToObjs(await sql(env,
+              `SELECT id, label, filename, version_no FROM book_versions
+                WHERE book_id=? AND is_current=1 AND kind<>'custom' ORDER BY version_no, id`, [bookId]));
+            vN = vBook.length;
+            const pageQ = rows.map((r) => String(r.qq)).filter(Boolean);
+            if (pageQ.length) {
+              const phq = pageQ.map(() => "?").join(",");
+              const cds = rowsToObjs(await sql(env,
+                `SELECT id, qq, max_uses FROM claim_codes
+                  WHERE admin_id=? AND status='active' AND qq IN (${phq}) ORDER BY id DESC`,
+                [adminId, ...pageQ]));
+              const cOf = new Map();
+              for (const c of cds) if (!cOf.has(String(c.qq))) cOf.set(String(c.qq), c);
+              const cids = [...cOf.values()].map((c) => Number(c.id));
+              const uMap = new Map();
+              if (cids.length) {
+                const ur = rowsToObjs(await sql(env,
+                  `SELECT code_id, version_id, uses FROM code_uses WHERE code_id IN (${cids.map(() => "?").join(",")})`,
+                  cids));
+                for (const u of ur) uMap.set(Number(u.code_id) + "|" + Number(u.version_id), Number(u.uses || 0));
+              }
+              for (const qq of pageQ) {
+                const c = cOf.get(qq);
+                const maxU = c ? Number(c.max_uses || 5) : 5;
+                const det = vBook.map((v) => {
+                  const used = c ? (uMap.get(Number(c.id) + "|" + Number(v.id)) || 0) : 0;
+                  return { id: Number(v.id), name: versionShowName(v), used, max: maxU, left: Math.max(0, maxU - used) };
+                });
+                vDetMap.set(qq, { det, maxU });
+              }
+            }
+          }
 
           return j({
             ok: true,
@@ -12655,6 +15089,12 @@ export default {
               const gi = gidMap.get(qq) || [];
               const inScope = !limited ? true
                 : (scopeQ.has(qq) || gi.some((id) => scopeG.has(id)));
+              const vd = vDetMap.get(qq) || null;
+              const det = vd ? vd.det : [];
+              const capV = (bookId && vN > 0) ? ((vd ? vd.maxU : 5) * vN) : null;
+              const sumV = (bookId && vN > 0 && det.length)
+                ? det.reduce((a, d) => a + d.left, 0)
+                : (left.has(qq) ? left.get(qq) : null);
               return {
                 ...r,
                 qq,
@@ -12663,6 +15103,9 @@ export default {
                 claimed: claimed.has(qq),
                 in_scope: inScope,
                 left_min: left.has(qq) ? left.get(qq) : null,
+                left_sum: sumV,
+                cap: capV,
+                ver_counts: det,
                 banned: r.status === "banned",
               };
             }),
@@ -12906,6 +15349,7 @@ export default {
                          code: nc, max_uses: 5 });
             }
             if (stmts.length) await sqlMany(env, stmts);
+            await auditLog(env, "codes.bulk", action, "n=" + out.length + " ids=" + ids.slice(0, 10).join(","), req, adminId);
             return j({ ok: true, action, changed: out.length, reset: clearUses, codes: out },
                      200, origin);
           }
@@ -13084,6 +15528,155 @@ export default {
                      batch_id: jobs[0] ? jobs[0].batch_id : "",   // 兼容单版本调用方
                      qq, code: codes[0]?.code || "",
                      version_count: jobs.length, jobs, eta: 90 }, 200, origin);
+        }
+
+        /* ---------- 2026-12-30 阶段 1：冷归档 / B2 回源 / 实时重生成 ---------- */
+        if (p === "/api/admin/archive" && req.method === "GET") {
+          await ensureArchive(env);
+          const cfg = await archCfg(env);
+          const st = rowsToObjs(await sql(env,
+            `SELECT state, COUNT(*) AS n, COALESCE(SUM(bytes),0) AS b FROM file_archive GROUP BY state`));
+          const stats = {};
+          for (const r of st) stats[String(r.state)] = { n: Number(r.n || 0), bytes: Number(r.b || 0) };
+          const books = rowsToObjs(await sql(env,
+            `SELECT b.id, b.title, b.archive_mode, b.archive_n_days,
+                    (SELECT COUNT(*) FROM files f JOIN book_versions v ON v.id=f.version_id
+                      WHERE f.book_id=b.id AND v.is_current=1 AND v.kind<>'custom' AND f.r2_key<>'') AS total_files,
+                    (SELECT COUNT(*) FROM file_archive fa WHERE fa.book_id=b.id AND fa.state='r2_deleted') AS archived_files,
+                    (SELECT COUNT(*) FROM file_archive fa WHERE fa.book_id=b.id AND fa.state='failed') AS failed_files
+               FROM books b WHERE b.admin_id=? ORDER BY b.id DESC`, [adminId]));
+          const failed = rowsToObjs(await sql(env,
+            `SELECT fa.file_id, fa.book_id, fa.qq_dummy AS qq, fa.r2_key, fa.b2_key, fa.bytes, fa.attempts,
+                    fa.last_error, fa.updated_at, b.title
+               FROM file_archive fa LEFT JOIN books b ON b.id=fa.book_id
+              WHERE fa.state='failed' ORDER BY fa.updated_at DESC LIMIT 30`.replace("fa.qq_dummy AS qq,", "")));
+          const tasks = rowsToObjs(await sql(env,
+            `SELECT rt.id, rt.book_id, rt.qq, rt.version_ids, rt.status, rt.attempts, rt.error,
+                    rt.requested_at, rt.finished_at, rt.notified_at, b.title,
+                    (SELECT expires_at FROM regen_codes rc WHERE rc.task_id=rt.id) AS code_expires_at
+               FROM regen_tasks rt LEFT JOIN books b ON b.id=rt.book_id
+              ORDER BY rt.created_at DESC LIMIT 30`));
+          return j({
+            ok: true, cfg,
+            b2_ready: b2Ready(env),
+            stats,
+            archived_bytes: (stats.r2_deleted || {}).bytes || 0,
+            books: books.map((b) => ({ ...b, id: Number(b.id), total_files: Number(b.total_files || 0),
+              archived_files: Number(b.archived_files || 0), failed_files: Number(b.failed_files || 0) })),
+            failed: failed.map((f) => ({ ...f, file_id: Number(f.file_id), bytes: Number(f.bytes || 0) })),
+            tasks: tasks.map((t) => ({ ...t, book_id: Number(t.book_id), attempts: Number(t.attempts || 0) })),
+            server_now: new Date().toISOString(),
+          }, 200, origin);
+        }
+
+        if (p === "/api/admin/archive/settings" && req.method === "POST") {
+          await ensureArchive(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const patch = {};
+          if (b.archive_enabled !== undefined) patch.archive_enabled = b.archive_enabled ? "1" : "0";
+          if (b.archive_n_days !== undefined) patch.archive_n_days = String(Math.max(1, Math.min(365, Number(b.archive_n_days) || 7)));
+          if (b.regen_enabled !== undefined) patch.regen_enabled = b.regen_enabled ? "1" : "0";
+          if (b.regen_daily_per_book !== undefined) patch.regen_daily_per_book = String(Math.max(1, Math.min(20, Number(b.regen_daily_per_book) || 1)));
+          if (b.regen_code_hours !== undefined) patch.regen_code_hours = String(Math.max(1, Math.min(168, Number(b.regen_code_hours) || 24)));
+          await saveArchCfg(env, patch);
+          await auditLog(env, "archive.settings", "archive", JSON.stringify(patch), req, adminId);
+          return j({ ok: true, cfg: await archCfg(env) }, 200, origin);
+        }
+
+        if (p === "/api/admin/archive/book" && req.method === "POST") {
+          await ensureArchive(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const bid = Number(b.book_id || 0);
+          const mode = String(b.archive_mode || "inherit");
+          if (!["inherit", "off", "custom"].includes(mode)) return j({ ok: false, error: "归档模式不合法" }, 400, origin);
+          let days = null;
+          if (mode === "custom") {
+            days = Number(b.archive_n_days);
+            if (!(days >= 1 && days <= 365)) return j({ ok: false, error: "自定义天数需在 1–365 之间" }, 400, origin);
+          }
+          const bk = rowsToObjs(await sql(env, "SELECT id,title FROM books WHERE id=? AND admin_id=?", [bid, adminId]))[0];
+          if (!bk) return j({ ok: false, error: "这本书不存在" }, 404, origin);
+          await sql(env, "UPDATE books SET archive_mode=?, archive_n_days=? WHERE id=? AND admin_id=?",
+            [mode, days, bid, adminId]);
+          await auditLog(env, "archive.book", "book:" + bid,
+            "mode=" + mode + (days ? " days=" + days : ""), req, adminId);
+          return j({ ok: true, book_id: bid, archive_mode: mode, archive_n_days: days }, 200, origin);
+        }
+
+        if (p === "/api/admin/archive/run" && req.method === "POST") {
+          await ensureArchive(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const bids = (Array.isArray(b.book_ids) ? b.book_ids : []).map(Number).filter(Boolean).slice(0, 200);
+          const fids = (Array.isArray(b.file_ids) ? b.file_ids : []).map(Number).filter(Boolean).slice(0, 500);
+          const retry = b.retry_failed ? "1" : "0";
+          if (!bids.length && !fids.length && !b.retry_failed && !b.all) {
+            return j({ ok: false, error: "请选择要归档的书或文件" }, 400, origin);
+          }
+          const d = await dispatchB2Archive(env, {
+            worker: env.PUBLIC_BASE || "", manual: "1",
+            book_ids: bids.join(","), file_ids: fids.join(","),
+            retry_failed: retry, limit: String(Math.max(1, Math.min(500, Number(b.limit) || 200))),
+          });
+          if (!d.ok) return j({ ok: false, error: "触发归档任务失败：" + d.body }, 502, origin);
+          await auditLog(env, "archive.manual", "books=" + bids.join(",") + " files=" + fids.join(","),
+            "retry=" + retry, req, adminId);
+          return j({ ok: true, dispatched: true, books: bids.length, files: fids.length, retry_failed: !!b.retry_failed }, 200, origin);
+        }
+
+        if (p === "/api/admin/archive/gc-old" && req.method === "POST") {
+          const r = await oldVersionPurge(env);
+          await auditLog(env, "archive.gc_old", "file_archive", "purged=" + r.purged + " freed=" + r.freed, req, adminId);
+          return j(r, 200, origin);
+        }
+
+        if (p === "/api/admin/regen/notify" && req.method === "POST") {
+          await ensureArchive(env);
+          let b = {};
+          try { b = await req.json(); } catch (_) { /* 空 body */ }
+          const tid = String(b.task_id || "");
+          const t = rowsToObjs(await sql(env, "SELECT id,status FROM regen_tasks WHERE id=?", [tid]))[0];
+          if (!t) return j({ ok: false, error: "任务不存在" }, 404, origin);
+          if (t.status !== "done") return j({ ok: false, error: "任务尚未完成" }, 409, origin);
+          const r = await regenIssueCodeAndMail(env, tid);
+          await auditLog(env, "regen.notify", tid, r.ok ? "resent" : "send_failed", req, adminId);
+          return j({ ok: !!r.ok, error: r.ok ? "" : (r.error || "发送失败") }, r.ok ? 200 : 502, origin);
+        }
+
+        if (p === "/api/admin/storage" && req.method === "GET") {
+          await ensureArchive(env);
+          const u = await usage(env);
+          const cfg = await archCfg(env);
+          const pref = {};
+          for (const pre of ["books/", "out/", "covers/", "backups/"]) {
+            let n = 0, bytes = 0, cursor = null, guard = 0;
+            do {
+              const r = await env.BUCKET.list({ limit: 1000, prefix: pre, cursor: cursor || undefined });
+              for (const o of (r.objects || [])) { n += 1; bytes += Number(o.size || 0); }
+              cursor = r.truncated ? r.cursor : null; guard++;
+            } while (cursor && guard < 20);
+            pref[pre] = { n, bytes };
+          }
+          const st = rowsToObjs(await sql(env,
+            "SELECT state, COUNT(*) AS n, COALESCE(SUM(bytes),0) AS b FROM file_archive GROUP BY state"));
+          const states = {};
+          for (const r of st) states[String(r.state)] = { n: Number(r.n || 0), bytes: Number(r.b || 0) };
+          const traffic = await r2Traffic7d(env);
+          return j({
+            ok: true,
+            r2: { used_bytes: u.bytes, limit_bytes: u.limit, objects: u.objects,
+                  free_bytes: Math.max(0, u.limit - u.bytes), prefixes: pref },
+            b2: { ready: b2Ready(env), bucket: env.B2_BUCKET || "", region: env.B2_REGION || "",
+                  free_bytes: 10 * 1000 * 1000 * 1000, archived_bytes: cfg.b2_usage_bytes,
+                  soft_limit_bytes: cfg.b2_soft_limit_bytes, hard_limit_bytes: cfg.b2_hard_limit_bytes,
+                  states, last_at: cfg.b2_usage_at, note: "B2 用量为内部账本估算，以 B2 控制台为准" },
+            traffic,
+            regen: { enabled: cfg.regen_enabled, daily: cfg.regen_daily_per_book, hours: cfg.regen_code_hours,
+                     tasks_24h: Number(rowsToObjs(await sql(env,
+                       "SELECT COUNT(*) AS n FROM regen_tasks WHERE created_at >= datetime('now','-1 day')"))[0]?.n || 0) },
+          }, 200, origin);
         }
 
         return j({ ok: false, error: "unknown admin api" }, 404, origin);
@@ -13355,7 +15948,7 @@ export default {
         if (!t.ok) return j({ ok: false, error: "bad token", why: t.why }, 401);
 
         const cur = rowsToObjs(await sql(env,
-          "SELECT status,done,total FROM wm_batches WHERE id=?", [b.batch_id]))[0];
+          "SELECT status,done,total,plan_id FROM wm_batches WHERE id=?", [b.batch_id]))[0];
         if (!cur) return j({ ok: false, error: "batch not found" }, 404);
         // 终态不可变：done/failed 之后再来的回调一律"幂等成功、不改库"。
         // 这条同时挡住 QA §3.1 的非法边（done→running、failed→done）。
@@ -13411,7 +16004,8 @@ export default {
                VALUES(?,?,?,?,?,?,?,?,?)
                ON CONFLICT(admin_id,qq,version_id) DO UPDATE SET
                  r2_key=excluded.r2_key, batch_id=excluded.batch_id,
-                 watermark_id=excluded.watermark_id, size=excluded.size`,
+                 watermark_id=excluded.watermark_id, size=excluded.size,
+                 created_at=datetime('now')`,
               [b2.admin_id, String(r.qq || ""), b2.book_id, b.batch_id,
                fkey, crypto.randomUUID(), r.watermark_id, useVer, fsize]);
           }
@@ -13439,22 +16033,26 @@ export default {
                VALUES(?,?,?,?,?,?,?,?)
                ON CONFLICT(admin_id,qq,version_id) DO UPDATE SET
                  r2_key=excluded.r2_key, batch_id=excluded.batch_id,
-                 watermark_id=excluded.watermark_id`,
+                 watermark_id=excluded.watermark_id, created_at=datetime('now')`,
               [b2.admin_id, b.qq, b2.book_id, b.batch_id,
                `out/${b.batch_id}/${b.watermark_id}.epub`, crypto.randomUUID(), b.watermark_id,
                curV2 ? Number(curV2.id) : null]);
           }
         }
         // finished_at 同时打上：done 与 failed 都是终态，都算"收敛"
+        const finalStatus = b.status === "failed" ? "failed" : "done";
         await sql(env,
           `UPDATE wm_batches
               SET status=?,done=done+?,failed=failed+?,reason=?,
                   finished_at=datetime('now'), updated_at=datetime('now')
             WHERE id=? AND status NOT IN ('done','failed')`,
-          [b.status || "done",
-           b.status === "failed" ? 0 : Math.max(1, recs.length),
-           b.status === "failed" ? 1 : 0,
+          [finalStatus,
+           finalStatus === "failed" ? 0 : Math.max(1, recs.length),
+           finalStatus === "failed" ? 1 : 0,
            (b.reason || "").slice(0, 200), b.batch_id]);
+        if (String(cur.plan_id || "").startsWith("regen:")) {
+          try { await regenOnPlanTerminal(env, String(cur.plan_id)); } catch (_) { /* 回调不因发码失败 */ }
+        }
         return j({ ok: true });
       }
 
@@ -13662,7 +16260,57 @@ export default {
         return j({ ok: true, grant, expires_in: 600 }, 200, origin);
       }
 
+      /* ---------- 2026-12-30：重生成专用领取码（核验 + 任务状态） ---------- */
+      if (p === "/api/regen/verify" && req.method === "POST") {
+        await ensureArchive(env);
+        let b = {};
+        try { b = await req.json(); } catch (_) { /* 空 body */ }
+        const adminId = 1;
+        const qq = String(b.qq || "").trim();
+        const bookId = Number(b.book_id || 1);
+        const code = String(b.code || "").replace(/\D/g, "").slice(0, 6);
+        if (!/^\d{5,12}$/.test(qq) || code.length !== 6) {
+          return j({ ok: false, code: "BAD_INPUT", error: "请输入 QQ 号和 6 位领取码" }, 400, origin);
+        }
+        const bk = rowsToObjs(await sql(env,
+          `SELECT id,title,share_status,
+                  (share_open_at  IS NOT NULL AND share_open_at  >  datetime('now')) AS not_yet,
+                  (share_close_at IS NOT NULL AND share_close_at <= datetime('now')) AS expired
+             FROM books WHERE id=? AND admin_id=?`, [bookId, adminId]))[0];
+        if (!bk) return j({ ok: false, code: "BOOK_NOT_FOUND", error: "没有这本书" }, 404, origin);
+        const shut = bk.share_status !== "open" || Number(bk.not_yet) === 1 || Number(bk.expired) === 1;
+        if (shut && !(await adminOK(env, req))) {
+          return j({ ok: false, code: "SHARE_CLOSED", book: bk.title,
+                     error: Number(bk.not_yet) === 1 ? "还没到开放时间" : "本次分享已结束，请联系发放人" }, 410, origin);
+        }
+        if (!(await adminOK(env, req))) {
+          const gate = await claimGate(env, adminId, qq, bookId);
+          if (gate) return j(gate.body, gate.status, origin);
+        }
+        const r = await regenVerifyCode(env, adminId, bookId, qq, code);
+        if (!r.ok) {
+          const st = r.code === "LOCKED" ? 403 : 400;
+          return j({ ok: false, code: r.code, error: r.error, left: r.left }, st, origin);
+        }
+        return j(r, 200, origin);
+      }
+      if (p === "/api/regen/status" && req.method === "GET") {
+        await ensureArchive(env);
+        const tid = String(url.searchParams.get("task_id") || "");
+        const qq = String(url.searchParams.get("qq") || "").trim();
+        if (!tid || !/^\d{5,12}$/.test(qq)) return j({ ok: false, error: "bad request" }, 400, origin);
+        const t = rowsToObjs(await sql(env,
+          "SELECT id,status,error,notified_at FROM regen_tasks WHERE id=? AND qq=?", [tid, qq]))[0];
+        if (!t) return j({ ok: false, error: "not found" }, 404, origin);
+        const st = String(t.status || "queued");
+        const msg = st === "done"
+          ? "已重新生成完成，请留意 QQ 邮箱里的领取码，也可在领取页输入领取码下载。"
+          : (st === "failed" ? "重生成遇到问题，请联系发放人。" : "成品已清理，正在重新生成，预计需要几分钟，可以直接退出页面，生成完成后邮件通知，请留意邮箱信息。");
+        return j({ ok: true, status: st, message: msg }, 200, origin);
+      }
+
       if (p === "/api/claim" && (req.method === "POST" || req.method === "GET")) {
+        await ensureArchive(env);
         await autoCleanFiles(env, ctx);
         // GET 也支持：手机首页直接 form 提交 / 扫码进来都是 GET，少一次前端拼 POST 的代码
         const b = req.method === "POST"
@@ -13708,8 +16356,29 @@ export default {
           viaGrant = true;
         }
 
+        /* 2026-12-30：重生成专用码签发的 regen grant（30 分钟，
+         * scope=admin:book:qq:task），不替代原全站领取码，只放行该任务内版本。 */
+        const regenGrant = String(b.regen_grant || url.searchParams.get("regen_grant") || "");
+        const regenTaskId = String(b.regen_task || url.searchParams.get("regen_task") || "");
+        let viaRegen = false, regenTask = null;
+        if (regenGrant && regenTaskId) {
+          const g = await checkToken(env, regenGrant, "regen", `${adminId}:${bookId}:${qq}:${regenTaskId}`);
+          if (!g.ok) {
+            return j({ ok: false, code: "REGEN_EXPIRED",
+                       error: "重新生成的领取码已失效，请重新验证或联系发放人" }, 403, origin);
+          }
+          regenTask = rowsToObjs(await sql(env,
+            "SELECT * FROM regen_tasks WHERE id=? AND admin_id=? AND book_id=? AND qq=?",
+            [regenTaskId, adminId, bookId, qq]))[0];
+          if (!regenTask || regenTask.status !== "done") {
+            return j({ ok: false, code: "REGEN_EXPIRED",
+                       error: "重新生成的领取码已失效，请重新验证或联系发放人" }, 403, origin);
+          }
+          viaRegen = true;
+        }
+
         let codeRow = null;
-        if (requireCode && !viaGrant) {
+        if (requireCode && !viaGrant && !viaRegen) {
           if (!rawCode) {
             return j({ ok: false, code: "CODE_REQUIRED", error: "请输入领取码" }, 400, origin);
           }
@@ -13770,19 +16439,25 @@ export default {
 
         /* 多版本：一次查出这本书的所有版本、该用户在各版本下的成品、各版本已用次数。
          * LEFT JOIN 保证"有版本但没成品"也能查到（显示成未生成，而不是报错）。 */
-        const vers = rowsToObjs(await sql(env,
+        let vers = rowsToObjs(await sql(env,
           `SELECT v.id AS version_id, v.version_no, v.label, v.filename, v.size AS vsize,
-                  f.r2_key,
+                  f.r2_key, fa.state AS ar_state,
                   IFNULL(u.uses, 0) AS used
              FROM book_versions v
              LEFT JOIN files f ON f.book_id = v.book_id AND f.version_id = v.id
                               AND f.qq = ? AND f.admin_id = ?
+             LEFT JOIN file_archive fa ON fa.r2_key = f.r2_key
              LEFT JOIN code_uses u ON u.code_id = ? AND u.version_id = v.id
             /* is_current=1 是关键：revision 被替换掉的旧版 is_current=0，
                否则"替换旧版"之后读者仍能拿到旧版，且下载次数按版本翻倍 */
             WHERE v.book_id = ? AND v.is_current = 1 AND v.kind<>'custom'
             ORDER BY v.version_no`,
           [qq, adminId, codeRow ? codeRow.id : 0, bookId]));
+        if (viaRegen && regenTask) {
+          let allow = [];
+          try { allow = JSON.parse(regenTask.version_ids || "[]").map(Number); } catch (_) { allow = []; }
+          vers = vers.filter((v) => allow.includes(Number(v.version_id)));
+        }
 
         /* 记一次"校验通过"：码表要看得出"已校验但没下载"这种卡住的中间态。
          * 只在有成品可用时记，避免把"还没打标"也算成校验过。 */
@@ -13794,17 +16469,55 @@ export default {
               WHERE id=?`, [codeRow.id]);
         }
 
-        const readyVers = vers.filter((v) => v.r2_key);
+        /* 已清理到 B2 的成品（r2_deleted）仍可下（/dl 会回源）；只有 purged 才算不可用。 */
+        const readyVers = vers.filter((v) => v.r2_key && String(v.ar_state || "") !== "purged");
+        const missingVers = vers.filter((v) => v.r2_key && String(v.ar_state || "") === "purged");
+        let regenInfo = null;
+        if (!viaRegen && missingVers.length) {
+          const rcfg = await archCfg(env);
+          if (rcfg.regen_enabled) {
+            regenInfo = await regenCreateTask(env, adminId, bookId, qq,
+              missingVers.map((v) => Number(v.version_id)));
+          }
+        }
+        if (!readyVers.length && missingVers.length && regenInfo) {
+          if (regenInfo.ok) {
+            return j({
+              ok: false, code: "REGEN_REQUIRED",
+              error: "成品已清理，正在重新生成，预计需要几分钟，可以直接退出页面，生成完成后邮件通知，请留意邮箱信息。",
+              message: "成品已清理，正在重新生成，预计需要几分钟，可以直接退出页面，生成完成后邮件通知，请留意邮箱信息。",
+              task_id: regenInfo.task ? regenInfo.task.id : "",
+              status: (regenInfo.task && regenInfo.task.status) || "queued",
+              book: bkRow.title,
+            }, 409, origin);
+          }
+          if (regenInfo.code === "REGEN_DAILY_LIMIT") {
+            return j({ ok: false, code: "REGEN_LIMIT", error: regenInfo.error || "今日重生成次数已用完，请联系发放人" }, 429, origin);
+          }
+        }
+
         if (readyVers.length) {
-          const maxUses = Number(codeRow ? codeRow.max_uses : 5);
+          let regenUsed = 0, regenCap = 5, regenRc = null;
+          if (viaRegen && regenTask) {
+            const rcfg = await archCfg(env);
+            regenCap = rcfg.regen_download_cap;
+            regenRc = rowsToObjs(await sql(env, "SELECT * FROM regen_codes WHERE task_id=?", [regenTask.id]))[0];
+            if (!regenRc) return j({ ok: false, code: "REGEN_EXPIRED", error: "重新生成的领取码已失效，请重新验证" }, 403, origin);
+            const expMs = new Date(String(regenRc.expires_at).replace(" ", "T") + "Z").getTime();
+            if ((isFinite(expMs) && expMs <= Date.now()) || Number(regenRc.attempts) >= 5) {
+              return j({ ok: false, code: "REGEN_EXPIRED", error: "重新生成的领取码已失效，请重新验证" }, 403, origin);
+            }
+            regenUsed = Number(regenRc.uses || 0);
+          }
+          const maxUses = viaRegen ? regenCap : Number(codeRow ? codeRow.max_uses : 5);
           /* 弱网实测：一部 20MB 的书在抖动链路上要十几分钟，旧口径（5 分钟起）
            * 会在中途 403，读者看到"资源出错"。这里把基准抬到 15 分钟、每 MB 再加 30 秒。 */
           const baseTtl = Number(env.DL_TTL || 900);
           const stamp = fileStamp();
           const list = [];
           for (const v of readyVers) {
-            const used = Number(v.used || 0);
-            const remaining = Math.max(0, maxUses - used);
+            const used = viaRegen ? regenUsed : Number(v.used || 0);
+            const remaining = viaRegen ? Math.max(0, regenCap - regenUsed) : Math.max(0, maxUses - used);
             /* 凭证有效期按体积给：固定 300 秒在弱网下撑不到 60MB 下完，
              * 第 6 段跨过 5 分钟就 403，前 5 段白下（前端评审 P0-4c）。
              * 每 MB 多给 15 秒，上限 30 分钟 —— 只是把 exp 放宽，签名/校验逻辑不变。 */
@@ -13827,8 +16540,11 @@ export default {
               usable: remaining > 0,
               // c/v 是给 /dl 用的：下载时才知道该给哪个版本扣次数
               url: remaining > 0
-                ? `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(v.r2_key)}&t=${tk}`
-                  + `&c=${codeRow ? codeRow.id : 0}&v=${v.version_id}`
+                ? (viaRegen
+                    ? `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(v.r2_key)}&t=${tk}`
+                      + `&v=${v.version_id}&rg=${encodeURIComponent(regenGrant)}&rt=${encodeURIComponent(regenTaskId)}`
+                    : `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(v.r2_key)}&t=${tk}`
+                      + `&c=${codeRow ? codeRow.id : 0}&v=${v.version_id}`)
                 : null,
               filename: `${base}_${stamp}.epub`,
             });
@@ -13841,7 +16557,7 @@ export default {
           }
           // 短链：同一本书多版本共用一个链接（读者不用逐个存链接）
           let shortUrl = "";
-          if (codeRow && String(env.SHORT_LINK ?? "1") !== "0") {
+          if (codeRow && !viaRegen && String(env.SHORT_LINK ?? "1") !== "0") {
             /* 回程短链也跟着书的窗口走：与书级短链同一口径，不再各自设期限 */
             let linkTtl = Number(env.LINK_TTL || 86400);
             if (bkRow.share_close_at) {
@@ -13855,7 +16571,7 @@ export default {
           /* 刷新保持校验态：只对"邮箱领取码"生效，且不超过邮箱码自身的有效期与 10 分钟。
            * 管理员手动发的码不记（那是长期码，记住会把公共设备变成长期通行证）。 */
           let remember = false, untilMs = 0;
-          if (viaGrant) {
+          if (!viaRegen && viaGrant) {
             /* 邮箱码换来的凭证：记住到"邮箱码自身的有效期"为止，且不超过 10 分钟。
              * 这样"码还剩 3 分钟"时，刷新后的校验态也只有 3 分钟 —— 与码同步。 */
             const o = rowsToObjs(await sql(env,
@@ -13869,7 +16585,7 @@ export default {
             }
             untilMs = cap;
             remember = untilMs > Date.now() + 5000;
-          } else if (codeRow && codeRow.expires_at) {
+          } else if (!viaRegen && codeRow && codeRow.expires_at) {
             const exp = new Date(String(codeRow.expires_at).replace(" ", "T") + "Z").getTime();
             untilMs = Math.min(exp, Date.now() + 10 * 60 * 1000);
             remember = isFinite(untilMs) && untilMs > Date.now();
@@ -13884,6 +16600,9 @@ export default {
             filename: usable[0].filename,
             uses_left: usable.reduce((a, x) => a + x.remaining, 1) - 1,
             max_uses: maxUses,
+            regen: viaRegen,
+            regen_task_id: viaRegen ? regenTaskId : "",
+            regen_pending: !!(regenInfo && regenInfo.ok && readyVers.length),
             pack: {
               usable: usable.length,
               total: list.length,
@@ -13908,6 +16627,106 @@ export default {
                                        version_no: Number(v.version_no),
                                        label: v.label || "" })),
         }, 409, origin);
+      }
+
+      /* ---------- 2026-12-30 阶段 1：冷归档内部接口（Actions 调用，X-Watchdog-Token 鉴权） ---------- */
+      if (p === "/internal/archive/plan" && req.method === "POST") {
+        const tok = req.headers.get("X-Watchdog-Token") || "";
+        if (!env.WATCHDOG_TOKEN || tok !== env.WATCHDOG_TOKEN) return j({ ok: false, error: "forbidden" }, 403);
+        let b = {};
+        try { b = await req.json(); } catch (_) { /* 空 body */ }
+        await ensureArchive(env);
+        if (!b2Ready(env)) return j({ ok: false, error: "B2 未配置" }, 503);
+        const cfg = await archCfg(env);
+        if (!b.manual && cfg.b2_usage_bytes >= cfg.b2_hard_limit_bytes) {
+          return j({ ok: true, files: [], count: 0, bytes: 0, skipped: "b2_hard_limit", b2_usage: cfg.b2_usage_bytes }, 200, origin);
+        }
+        const r = await archivePlan(env, b);
+        if (r.ok) await auditLog(env, b.manual ? "archive.plan_manual" : "archive.plan_auto", "archive",
+          "files=" + r.count + " bytes=" + r.bytes, req, 1);
+        return j(r, r.ok ? 200 : 400, origin);
+      }
+      if (p === "/internal/archive/confirm" && req.method === "POST") {
+        const tok = req.headers.get("X-Watchdog-Token") || "";
+        if (!env.WATCHDOG_TOKEN || tok !== env.WATCHDOG_TOKEN) return j({ ok: false, error: "forbidden" }, 403);
+        let b = {};
+        try { b = await req.json(); } catch (_) { /* 空 body */ }
+        await ensureArchive(env);
+        if (!b2Ready(env)) return j({ ok: false, error: "B2 未配置" }, 503);
+        const fid = Number(b.file_id || 0);
+        if (!fid) return j({ ok: false, error: "missing file_id" }, 400, origin);
+        const fa = rowsToObjs(await sql(env, "SELECT * FROM file_archive WHERE file_id=?", [fid]))[0];
+        const f = rowsToObjs(await sql(env, "SELECT * FROM files WHERE id=?", [fid]))[0];
+        if (!fa || !f) return j({ ok: false, error: "归档记录不存在" }, 404, origin);
+        const b2key = String(b.b2_key || fa.b2_key || b2KeyOf(f.r2_key));
+        const size = Number(b.bytes || fa.bytes || f.size || 0);
+        const h = await b2Head(env, b2key);
+        if (!h.ok || (size > 0 && Number(h.size) !== size)) {
+          const err = "B2 校验失败: " + (h.ok ? ("size " + h.size + " != " + size) : ("head " + (h.error || h.status)));
+          await sql(env,
+            "UPDATE file_archive SET state='failed', last_error=?, updated_at=datetime('now') WHERE file_id=?",
+            [err.slice(0, 300), fid]);
+          return j({ ok: false, error: err }, 502, origin);
+        }
+        /* 先传后验通过，才允许删 R2 */
+        let r2existed = false;
+        try { r2existed = !!(await env.BUCKET.head(f.r2_key)); } catch (_) { r2existed = false; }
+        if (r2existed) await env.BUCKET.delete(f.r2_key);
+        if (r2existed) {
+          await sql(env,
+            "UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-1), updated_at=datetime('now') WHERE id=1",
+            [size]);
+        }
+        const cfg = await archCfg(env);
+        const newUsed = cfg.b2_usage_bytes + size;
+        await sqlMany(env, [
+          { q: `UPDATE file_archive
+                   SET state='r2_deleted', b2_key=?, bytes=?, sha256=?, etag=?,
+                       verified_at=datetime('now'), archived_at=datetime('now'),
+                       last_error='', updated_at=datetime('now')
+                 WHERE file_id=?`, args: [b2key, size, String(b.sha256 || "").slice(0, 128),
+                                          String(b.etag || h.etag || "").slice(0, 128), fid] },
+          { q: `INSERT INTO app_config(k,v,updated_at) VALUES('b2_usage_bytes',?,datetime('now'))
+                ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=datetime('now')`, args: [String(newUsed)] },
+          { q: `INSERT INTO app_config(k,v,updated_at) VALUES('b2_usage_at',?,datetime('now'))
+                ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=datetime('now')`,
+            args: [new Date().toISOString().slice(0, 19).replace("T", " ")] },
+        ]);
+        let rolling = null;
+        try { if (newUsed >= cfg.b2_soft_limit_bytes) rolling = await archiveRollingPurge(env); } catch (_) { /* 滚动清理失败不影响归档 */ }
+        await auditLog(env, "archive.confirm", "file:" + fid,
+          "bytes=" + size + " r2_deleted=" + (r2existed ? 1 : 0) + (rolling ? " rolling=" + rolling.purged : ""), req, 1);
+        return j({ ok: true, file_id: fid, state: "r2_deleted", bytes: size, b2_usage: newUsed, rolling }, 200, origin);
+      }
+      if (p === "/internal/archive/fail" && req.method === "POST") {
+        const tok = req.headers.get("X-Watchdog-Token") || "";
+        if (!env.WATCHDOG_TOKEN || tok !== env.WATCHDOG_TOKEN) return j({ ok: false, error: "forbidden" }, 403);
+        let b = {};
+        try { b = await req.json(); } catch (_) { /* 空 body */ }
+        await ensureArchive(env);
+        const fid = Number(b.file_id || 0);
+        if (!fid) return j({ ok: false, error: "missing file_id" }, 400, origin);
+        const err = String(b.error || "archive failed").slice(0, 300);
+        await sql(env,
+          "UPDATE file_archive SET state='failed', last_error=?, updated_at=datetime('now') WHERE file_id=?",
+          [err, fid]);
+        await auditLog(env, "archive.fail", "file:" + fid, err, req, 1);
+        return j({ ok: true, file_id: fid, state: "failed" }, 200, origin);
+      }
+
+      /* ---------- ④a-2 定时备份入口（Actions 每天调）：X-Watchdog-Token 鉴权 ---------- */
+      if (p === "/internal/backup/run" && req.method === "POST") {
+        const tok = req.headers.get("X-Watchdog-Token") || "";
+        if (!env.WATCHDOG_TOKEN || tok !== env.WATCHDOG_TOKEN) {
+          return j({ ok: false, error: "forbidden" }, 403);
+        }
+        try {
+          const meta = await runBackup(env, "cron");
+          await auditLog(env, "backup.cron", meta.key, "bytes=" + meta.bytes + " tables=" + meta.tables, req, 1);
+          return j({ ok: true, ...meta }, 200, origin);
+        } catch (e) {
+          return j({ ok: false, error: String(e && e.message || e) }, 500, origin);
+        }
       }
 
       /* ---------- ④b 看门狗：把"卡在非终态"的批次收敛成 failed ----------
@@ -14339,22 +17158,25 @@ export default {
           return { id: it.id, title: it.title, author: it.author, ctype: it.ctype, ver: it.ver,
                    is_free: it.is_free, price: it.price, promo_price: it.promo_price,
                    in_bundle: it.in_bundle, bundle_id: it.bundle_id, note: it.note,
-                   cover_url: it.cover_url, previews: it.previews };
+                   cover_url: it.cover_url, cover_thumb: it.cover_thumb, previews: it.previews };
         });
         const bundles = rowsToObjs(crs[2]).map(catBundleOut);
         return new Response(JSON.stringify({ ok: true, items, bundles }), { status: 200, headers: ph });
       }
-      /* 2026-12-19：书单封面/预览图（R2 covers/）——只允许 book-<数字> 与 p-<hex> 两种名字 */
-      if (p.indexOf("/c/") === 0 && req.method === "GET") {
+      /* 2026-12-19：书单封面/预览图（R2 covers/）——只允许 book-<数字> 与 p-<hex>；
+       * 2026-12-26：支持 t- 前缀的缩略图（covers/t-book-10），缺失时回退原图，
+       * 并允许管理端跨域 canvas 读取以生成缩略图（原图一张 0.7~1.6MB，手机加载极慢）。 */
+      if (p.indexOf("/c/") === 0 && (req.method === "GET" || req.method === "HEAD")) {
         const name = decodeURIComponent(p.slice(3));
-        if (!/^(book-[0-9]{1,12}|p-[a-f0-9]{8,40})$/.test(name)) {
-          return new Response("not found", { status: 404 });
-        }
-        const obj = await env.BUCKET.get("covers/" + name);
+        const m = name.match(/^(t-)?(book-[0-9]{1,12}|p-[a-f0-9]{8,40})$/);
+        if (!m) return new Response("not found", { status: 404 });
+        let obj = await env.BUCKET.get("covers/" + name);
+        if (!obj && m[1]) obj = await env.BUCKET.get("covers/" + m[2]);   // 缩略图还没生成 → 回退原图
         if (!obj) return new Response("not found", { status: 404 });
         const ct = (obj.httpMetadata && obj.httpMetadata.contentType) || "image/jpeg";
-        return new Response(obj.body, { status: 200,
-          headers: { "Content-Type": ct, "Cache-Control": "public, max-age=300" } });
+        return new Response(req.method === "HEAD" ? null : obj.body, { status: 200,
+          headers: { "Content-Type": ct, "Cache-Control": "public, max-age=300",
+                     "Access-Control-Allow-Origin": "*", "Cross-Origin-Resource-Policy": "cross-origin" } });
       }
       if ((p === "/books" || p.startsWith("/books/")) && req.method === "GET") {
         const token = p.startsWith("/books/") ? decodeURIComponent(p.slice("/books/".length)) : "";
@@ -14590,6 +17412,7 @@ export default {
       }
 
       if (p === "/dl" && req.method === "GET") {
+        await ensureArchive(env);
         const key = url.searchParams.get("k") || "";
         const tok = url.searchParams.get("t") || "";
         if (!key) return new Response("bad key", { status: 400 });
@@ -14637,6 +17460,33 @@ export default {
             if (base) dlName = `${base}_${fileStamp()}.epub`;
           }
         }
+
+        /* 2026-12-30：重生成专用码 grant（scope=admin:book:qq:task）；
+         * 不消耗原领取码 5 次额度，但单任务码 24h 最多 5 次首段（regen_codes.uses）。 */
+        const rg = url.searchParams.get("rg") || "";
+        const rt = url.searchParams.get("rt") || "";
+        let regenTask = null;
+        if (win && rg && rt) {
+          const scope = `${win.admin_id}:${win.book_id}:${win.qq}:${rt}`;
+          const g = await checkToken(env, rg, "regen", scope);
+          if (!g.ok) return new Response("forbidden", { status: 403 });
+          const tk = rowsToObjs(await sql(env,
+            "SELECT * FROM regen_tasks WHERE id=? AND admin_id=? AND book_id=? AND qq=?",
+            [rt, win.admin_id, win.book_id, win.qq]))[0];
+          if (!tk || tk.status !== "done") return new Response("重生成尚未完成", { status: 403 });
+          let vids = [];
+          try { vids = JSON.parse(tk.version_ids || "[]"); } catch (_) { vids = []; }
+          if (!vids.map(Number).includes(Number(win.version_id))) {
+            return new Response("领取码不适用于这个版本", { status: 403 });
+          }
+          const rc = rowsToObjs(await sql(env, "SELECT * FROM regen_codes WHERE task_id=?", [rt]))[0];
+          if (!rc) return new Response("领取码无效", { status: 403 });
+          const expMs = new Date(String(rc.expires_at).replace(" ", "T") + "Z").getTime();
+          if (isFinite(expMs) && expMs <= Date.now()) return new Response("领取码已过期", { status: 410 });
+          if (Number(rc.attempts) >= 5) return new Response("试错次数过多", { status: 403 });
+          regenTask = { task: tk, rc };
+        }
+
         const base = {
           "Content-Type": "application/epub+zip",
           "Accept-Ranges": "bytes",
@@ -14646,74 +17496,104 @@ export default {
             `attachment; filename="book.epub"; filename*=UTF-8''${encodeURIComponent(dlName)}`,
         };
 
-        const h = await env.BUCKET.head(key);
-        if (!h) return new Response("not found", { status: 404 });
-        const total = Number(h.size) || 0;
+        let h = await env.BUCKET.head(key);
+        let total = h ? (Number(h.size) || 0) : 0;
+        let faRow = null;
+        if (!h) {
+          faRow = rowsToObjs(await sql(env,
+            "SELECT * FROM file_archive WHERE r2_key=? AND state='r2_deleted' LIMIT 1", [key]))[0] || null;
+          if (!faRow) return new Response("not found", { status: 404 });
+          total = Number(faRow.bytes || 0);
+        }
+
+        const rangeHdr = (req.headers.get("Range") || "").trim();
+        const rm0 = /^bytes=0-(\d*)/.exec(rangeHdr);
+        const isFirstChunk = !rangeHdr || (!!rm0 && rm0[1] !== "0");
 
         /* 按版本扣下载次数。
          * 为什么在下载时扣而不是领取时：用户点了领取但没下载（网络差、存书签）不该扣。
          * 为什么只认首段：分片下载会发 6 个 Range 请求，只有一段从 0 开始。
-         * 为什么要 5 分钟去重：手抖连点不该被扣两次。 */
+         * 为什么要 30 分钟去重：手抖连点不该被扣两次。 */
         if (win && win.version_id) {
-          const qc = Number(url.searchParams.get("c") || 0);
-          /* 2026-12-11 安全修复（测试 agent D1/D2/D4）：
-           * 成品下载必须带合法、且归属于该文件领取人（win.qq）的领取码 c。
-           * ① 去掉 c → 403（原来能无限下且不扣次，"次数上限"防线失效）；
-           * ② 改成别人的 c → 403（原来会扣他人额度）；
-           * ③ c 不存在 → 403（原来会往 code_uses 写脏行）。
-           * 关键：溯源工单(trace/)与母本打标(books/)的 key 不在 files 表，
-           * win=null，**根本不进这个分支**，所以这次加严绝不影响云端解码/打标。 */
-          if (!qc) return new Response("缺少领取码标识，请从分享链接重新领取", { status: 403 });
-          /* 2026-12-12 第三轮回归 P1-2（TOCTOU）：作废/过期后，已发出的 /dl 链接
-           * 仍能下载并扣次（只在签发时判过 status，下载时不判）。
-           * 这里补一次 status / expires_at 校验：不是 active 或已过期 → 410，
-           * 与 claimGate 的码状态口径一致。扣次发生在后面，被挡住的不扣次。 */
-          const cc = rowsToObjs(await sql(env,
-            `SELECT qq, status,
-                    (expires_at IS NOT NULL AND expires_at <= datetime('now')) AS expired
-               FROM claim_codes WHERE id=?`, [qc]))[0];
-          /* 无效 c（不存在）→ 403（与 D4"不写脏行"同口径）；
-           * 码存在但已作废/过期 → 410（与 claimGate 状态口径一致）。 */
-          if (!cc) return new Response("领取码与下载文件不匹配", { status: 403 });
-          if (cc.status !== "active" || Number(cc.expired) === 1) {
-            return new Response("领取码已作废或已过期", { status: 410 });
-          }
-          /* 归属：c 的 qq 必须是"持有这个成品 key"的人之一。
-           * 用 IN 查所有匹配 files 行，而不是只比 win.qq（LIMIT 1 那条）——
-           * 有些历史/多版本数据同一 key 挂多个 qq，避免误伤合法读者。
-           * 生产里成品 key 按 qq 隔离（out/<batch>/<qq>/...），天然一人一 key。 */
-          const owners = rowsToObjs(await sql(env,
-            "SELECT qq FROM files WHERE r2_key=?", [key])).map((f) => String(f.qq));
-          if (!owners.includes(String(cc.qq))) {
-            return new Response("领取码与下载文件不匹配", { status: 403 });
-          }
-          const rh = (req.headers.get("Range") || "").trim();
-          /* 只认"真的在下载第一段"：无 Range（整包下）、bytes=0-（开到尾）、
-           * 或 bytes=0-N 且 N>0。前端探测总大小会发 bytes=0-0（只取 1 字节），
-           * 旧写法把它当首段，于是"只是看了一眼大小"就先扣一次额度（审计 P0-A）。 */
-          const rm = /^bytes=0-(\d*)/.exec(rh);
-          const isFirstChunk = !rh || (!!rm && rm[1] !== "0");
-          if (qc && isFirstChunk) {
-            /* 30 分钟窗口：浏览器断点续传/失败重下都可能从 0 重新开始，
-             * 旧口径 5 分钟一过就又扣一次，读者额度就是这么被"吃"掉的。 */
-            const bucket = Math.floor(Date.now() / 1800000);
-            const dk = `dl:${qc}:${win.version_id}:${bucket}`;
-            if (!(await env.KV.get(dk))) {
-              await env.KV.put(dk, "1", { expirationTtl: 1800 });
-              const cm = rowsToObjs(await sql(env,
-                "SELECT max_uses FROM claim_codes WHERE id=?", [qc]))[0];
-              const cap = Number(cm ? cm.max_uses : 10);
-              // WHERE uses < cap 是原子兜底：并发下不会超发
-              await sqlRetry(env,
-                `INSERT INTO code_uses(code_id,version_id,uses) VALUES(?,?,1)
-                 ON CONFLICT(code_id,version_id) DO UPDATE SET
-                   uses = uses + 1, updated_at = datetime('now')
-                 WHERE code_uses.uses < ?`, [qc, win.version_id, cap]);
+          if (regenTask) {
+            if (isFirstChunk) {
+              const bucket = Math.floor(Date.now() / 1800000);
+              const dk = `rgdl:${rt}:${win.version_id}:${bucket}`;
+              if (!(await env.KV.get(dk))) {
+                const cfg = await archCfg(env);
+                const cap = cfg.regen_download_cap;
+                const used = Number(regenTask.rc.uses || 0);
+                if (used >= cap) {
+                  return new Response("这个领取码的下载次数已用完，请联系发放人", { status: 403 });
+                }
+                await env.KV.put(dk, "1", { expirationTtl: 1800 });
+                const up = await sql(env,
+                  "UPDATE regen_codes SET uses=uses+1 WHERE task_id=? AND uses < ?", [rt, cap]);
+                if (up.changes !== 1) {
+                  return new Response("这个领取码的下载次数已用完，请联系发放人", { status: 403 });
+                }
+              }
+            }
+          } else {
+            const qc = Number(url.searchParams.get("c") || 0);
+            if (!qc) return new Response("缺少领取码标识，请从分享链接重新领取", { status: 403 });
+            /* 2026-12-12 第三轮回归 P1-2（TOCTOU）：作废/过期后，已发出的 /dl 链接
+             * 仍能下载并扣次（只在签发时判过 status，下载时不判）。
+             * 这里补一次 status / expires_at 校验：不是 active 或已过期 → 410，
+             * 与 claimGate 的码状态口径一致。扣次发生在后面，被挡住的不扣次。 */
+            const cc = rowsToObjs(await sql(env,
+              `SELECT qq, status,
+                      (expires_at IS NOT NULL AND expires_at <= datetime('now')) AS expired
+                 FROM claim_codes WHERE id=?`, [qc]))[0];
+            if (!cc) return new Response("领取码与下载文件不匹配", { status: 403 });
+            if (cc.status !== "active" || Number(cc.expired) === 1) {
+              return new Response("领取码已作废或已过期", { status: 410 });
+            }
+            const owners = rowsToObjs(await sql(env,
+              "SELECT qq FROM files WHERE r2_key=?", [key])).map((f) => String(f.qq));
+            if (!owners.includes(String(cc.qq))) {
+              return new Response("领取码与下载文件不匹配", { status: 403 });
+            }
+            if (isFirstChunk) {
+              const bucket = Math.floor(Date.now() / 1800000);
+              const dk = `dl:${qc}:${win.version_id}:${bucket}`;
+              if (!(await env.KV.get(dk))) {
+                await env.KV.put(dk, "1", { expirationTtl: 1800 });
+                const cm = rowsToObjs(await sql(env,
+                  "SELECT max_uses FROM claim_codes WHERE id=?", [qc]))[0];
+                const cap = Number(cm ? cm.max_uses : 10);
+                await sqlRetry(env,
+                  `INSERT INTO code_uses(code_id,version_id,uses) VALUES(?,?,1)
+                   ON CONFLICT(code_id,version_id) DO UPDATE SET
+                     uses = uses + 1, updated_at = datetime('now')
+                   WHERE code_uses.uses < ?`, [qc, win.version_id, cap]);
+              }
             }
           }
         }
 
-        const m = /^bytes=(\d*)-(\d*)$/.exec((req.headers.get("Range") || "").trim());
+        /* R2 有对象 → 直接走 R2；R2 对象已归档删除 → 从 B2 流式回源（Range 透传 + 重试 1 次）。 */
+        if (!h) {
+          if (!b2Ready(env)) return new Response("文件暂时不可用，请稍后重试", { status: 502 });
+          const up = await b2Open(env, faRow.b2_key, rangeHdr || undefined);
+          if (up.status === 416) {
+            return new Response("range not satisfiable",
+              { status: 416, headers: { "Content-Range": up.headers.get("content-range") || `bytes */${total}` } });
+          }
+          if (!up.ok) {
+            try { await up.body?.cancel(); } catch (_) { /* ignore */ }
+            return new Response("文件暂时不可用，请稍后重试", { status: up.status === 404 ? 404 : 502 });
+          }
+          const hh = Object.assign({}, base);
+          for (const name of ["content-length", "content-range", "etag", "last-modified", "accept-ranges"]) {
+            const v = up.headers.get(name);
+            if (v != null) hh[name.replace(/(^|-)([a-z])/g, (m, a, c) => a + c.toUpperCase())] = v;
+          }
+          hh["Cache-Control"] = "no-store";
+          return new Response(up.body, { status: up.status, headers: hh });
+        }
+
+        const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHdr);
         if (!m) {
           const obj = await env.BUCKET.get(key);
           if (!obj) return new Response("not found", { status: 404 });
