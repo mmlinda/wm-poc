@@ -1537,7 +1537,7 @@ async function archivePlan(env, opt) {
     "v.is_current=1", "v.kind<>'custom'",
     "f.r2_key<>''",
     "b.archive_mode<>'off'",
-    "(fa.state IS NULL OR fa.state='failed')",
+    "(fa.state IS NULL OR fa.state='failed' OR fa.r2_key<>f.r2_key)",
     "NOT EXISTS (SELECT 1 FROM wm_batches wb WHERE wb.book_id=f.book_id AND wb.status IN ('queued','running'))",
     "NOT EXISTS (SELECT 1 FROM regen_tasks rt WHERE rt.admin_id=f.admin_id AND rt.book_id=f.book_id AND rt.qq=f.qq AND rt.status IN ('queued','running'))",
   ];
@@ -1554,13 +1554,39 @@ async function archivePlan(env, opt) {
   }
   const rows = rowsToObjs(await sql(env,
     `SELECT f.id AS file_id, f.book_id, f.version_id, f.qq, f.r2_key, f.size AS bytes,
-            v.is_current, v.kind, b.title, b.archive_mode, b.archive_n_days
+            v.is_current, v.kind, b.title, b.archive_mode, b.archive_n_days,
+            fa.r2_key AS old_r2_key, fa.b2_key AS old_b2_key, fa.bytes AS old_bytes, fa.state AS old_state
        FROM files f
        JOIN books b ON b.id=f.book_id
        JOIN book_versions v ON v.id=f.version_id
        LEFT JOIN file_archive fa ON fa.file_id=f.id
       WHERE ${where.join(" AND ")}
       ORDER BY f.id LIMIT ${limit}`, args));
+  /* 重打/重新打标后同一 files 行 r2_key 已变：旧归档记录里的 B2/R2 旧对象顺带清掉并冲减账本，
+   * 否则新成品永远被旧 file_archive.state 挡住，旧对象也会泄漏。 */
+  for (const r of rows) {
+    if (r.old_r2_key && String(r.old_r2_key) !== String(r.r2_key)) {
+      if (r.old_b2_key && String(r.old_state || "") === "r2_deleted" && b2Ready(env)) {
+        try {
+          const dd = await b2Delete(env, String(r.old_b2_key));
+          if (dd.ok) {
+            await sql(env,
+              "UPDATE app_config SET v=CAST(MAX(0, CAST(v AS INTEGER)-?) AS TEXT), updated_at=datetime('now') WHERE k='b2_usage_bytes'",
+              [Number(r.old_bytes || 0)]);
+          }
+        } catch (_) { /* 旧归档清理失败不阻塞新归档 */ }
+      }
+      try {
+        const oh = await env.BUCKET.head(String(r.old_r2_key));
+        if (oh) {
+          await env.BUCKET.delete(String(r.old_r2_key));
+          await sql(env,
+            "UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-1), updated_at=datetime('now') WHERE id=1",
+            [Number(r.old_bytes || 0)]);
+        }
+      } catch (_) { /* 忽略 */ }
+    }
+  }
   const files = rows.map((r) => ({
     file_id: Number(r.file_id), book_id: Number(r.book_id), version_id: Number(r.version_id),
     qq: String(r.qq || ""), r2_key: String(r.r2_key || ""),
@@ -14858,26 +14884,10 @@ export default {
            *
            * 但成品确实没有保留价值：他被封后永远下不了，溯源要的是母本 + 打标密钥，
            * 成品本身不参与解码。所以给一个显式入口「清理已拉黑者的成品」释放空间。 */
-          let purged = 0, freed = 0;
-          if (b.purge === true) {
-            const fs = rowsToObjs(await sql(env,
-              `SELECT r2_key,size FROM files WHERE admin_id=? AND qq IN (${ph})`,
-              [adminId, ...qqs]));
-            const keys = fs.map((f) => f.r2_key).filter(Boolean);
-            freed = fs.reduce((a, f) => a + Number(f.size || 0), 0);
-            for (let i = 0; i < keys.length; i += 1000) {
-              await env.BUCKET.delete(keys.slice(i, i + 1000));
-            }
-            if (keys.length) {
-              await sqlMany(env, [
-                { q: `DELETE FROM files WHERE admin_id=? AND qq IN (${ph})`,
-                  args: [adminId, ...qqs] },
-                { q: `UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-?)
-                       WHERE id=1`, args: [freed, keys.length] },
-              ]);
-              purged = keys.length;
-            }
-          }
+          /* 2026-12-30：拉黑即直接清（R2 + B2），保留 files 台账（/dl 仍能先判 403 BANNED，
+           * 溯源/对账不受影响）；不等滚动清理。 */
+          const pr = await blocklistPurgeAll(env, adminId, qqs);
+          const purged = pr.purged, freed = pr.freed;
           const afterN = Number(rowsToObjs(await sql(env,
             "SELECT COUNT(*) AS n FROM blocklist WHERE admin_id=?", [adminId]))[0]?.n || 0);
           await auditLog(env, "blocklist.add", qqs.slice(0, 8).join(","),
@@ -15546,10 +15556,10 @@ export default {
                     (SELECT COUNT(*) FROM file_archive fa WHERE fa.book_id=b.id AND fa.state='failed') AS failed_files
                FROM books b WHERE b.admin_id=? ORDER BY b.id DESC`, [adminId]));
           const failed = rowsToObjs(await sql(env,
-            `SELECT fa.file_id, fa.book_id, fa.qq_dummy AS qq, fa.r2_key, fa.b2_key, fa.bytes, fa.attempts,
+            `SELECT fa.file_id, fa.book_id, fa.r2_key, fa.b2_key, fa.bytes, fa.attempts,
                     fa.last_error, fa.updated_at, b.title
                FROM file_archive fa LEFT JOIN books b ON b.id=fa.book_id
-              WHERE fa.state='failed' ORDER BY fa.updated_at DESC LIMIT 30`.replace("fa.qq_dummy AS qq,", "")));
+              WHERE fa.state='failed' ORDER BY fa.updated_at DESC LIMIT 30`));
           const tasks = rowsToObjs(await sql(env,
             `SELECT rt.id, rt.book_id, rt.qq, rt.version_ids, rt.status, rt.attempts, rt.error,
                     rt.requested_at, rt.finished_at, rt.notified_at, b.title,
@@ -16637,6 +16647,7 @@ export default {
         try { b = await req.json(); } catch (_) { /* 空 body */ }
         await ensureArchive(env);
         if (!b2Ready(env)) return j({ ok: false, error: "B2 未配置" }, 503);
+        try { await oldVersionPurge(env); } catch (_) { /* 每日顺带清历史版本成品对象，保留台账 */ }
         const cfg = await archCfg(env);
         if (!b.manual && cfg.b2_usage_bytes >= cfg.b2_hard_limit_bytes) {
           return j({ ok: true, files: [], count: 0, bytes: 0, skipped: "b2_hard_limit", b2_usage: cfg.b2_usage_bytes }, 200, origin);
