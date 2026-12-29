@@ -264,6 +264,9 @@ await bootSql("DELETE FROM recipients");
 // 领取码也归零：local.db 是复用的，脏码会让"改码后旧码失效"这类断言在第二次跑时假失败
 await bootSql("DELETE FROM claim_codes");
 await bootSql("DELETE FROM files");
+await bootSql("DELETE FROM file_archive");
+await bootSql("DELETE FROM regen_codes");
+await bootSql("DELETE FROM regen_tasks");
 // 口令状态归零：让"初始口令 → 改口令"这条链每次都从干净状态开始
 await bootSql("DELETE FROM app_config WHERE k LIKE 'admin_pw_%'");
 await bootSql("INSERT OR IGNORE INTO app_config(k,v) VALUES('admin_pw_ver','1')");
