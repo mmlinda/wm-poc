@@ -184,9 +184,17 @@ def main():
             if hcode != 200 or hsize != size or (hetag and hetag.lower() != md5_hex.lower()):
                 raise RuntimeError("B2 verify failed head=%s size=%s/%s etag=%s/%s" % (
                     hcode, hsize, size, hetag, md5_hex))
-            cc, cr = worker_post(worker, token, "/internal/archive/confirm", {
-                "file_id": fid, "b2_key": b2key, "bytes": size,
-                "sha256": sha.hexdigest(), "etag": put_etag or hetag})
+            cc, cr = 0, {}
+            for attempt in range(2):
+                cc, cr = worker_post(worker, token, "/internal/archive/confirm", {
+                    "file_id": fid, "b2_key": b2key, "bytes": size,
+                    "sha256": sha.hexdigest(), "etag": put_etag or hetag})
+                if cc == 200 and cr.get("ok"):
+                    break
+                if attempt == 0 and (cc >= 500 or cc == 0):
+                    time.sleep(1.5)
+                    continue
+                break
             if cc != 200 or not cr.get("ok"):
                 raise RuntimeError("confirm HTTP %s %s" % (cc, str(cr.get("error") or cr)[:200]))
             ok_n += 1
