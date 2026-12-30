@@ -22,6 +22,7 @@ const ms = (x) => Math.round(x);
 /* ---------------- 假 R2 / KV ---------------- */
 const bucket = new Map();
 const b2bucket = new Map();
+let b2HeadFail = 0;
 const kv = new Map();
 
 const BUCKET = {
@@ -149,6 +150,7 @@ globalThis.fetch = async (input, init) => {
     const b = b2bucket.get(key);
     if (!b) return new Response("not found", { status: 404 });
     if (method === "HEAD") {
+      if (b2HeadFail > 0) { b2HeadFail--; return new Response(null, { status: 503 }); }
       return new Response(null, { status: 200, headers: {
         "Content-Length": String(b.length), ETag: '"etag-' + b.length + '"' } });
     }
@@ -3291,14 +3293,15 @@ let bad = rows.filter((x) => !x.ok);
       badConf.status === 502 && r2Kept && faFailed === "failed", badConf.ms,
       `status=${badConf.status} state=${faFailed} r2=${r2Kept}`);
 
-    const plan2 = await call("POST", "/internal/archive/plan", { manual: true, book_ids: [BID] }, { "X-Watchdog-Token": "wd-local" });
+    const plan2 = await call("POST", "/internal/archive/plan", { manual: true, retry_failed: true }, { "X-Watchdog-Token": "wd-local" });
     b2bucket.set(b2key, new Uint8Array(4096).fill(7));
+    b2HeadFail = 2;   // 模拟 B2 HEAD 连续两次 503：Worker 应自动重试并确认成功
     const conf = await call("POST", "/internal/archive/confirm",
       { file_id: fileId, b2_key: b2key, bytes: 4096, sha256: "sha-test", etag: "etag-test" },
       { "X-Watchdog-Token": "wd-local" });
     const faState = await sqlVal("SELECT state FROM file_archive WHERE file_id=?", [fileId]);
     const b2ok = b2bucket.has(b2key) && b2bucket.get(b2key).length === 4096;
-    rec("㊿ 阶段1 先传 B2 校验成功再删 R2 + 记账",
+    rec("㊿ 阶段1 重试失败计划 + B2 HEAD 503 自动重试后确认成功删 R2",
       plan2.data.count === 1 && conf.status === 200 && conf.data.ok && !bucket.has("out/test-arch-601.epub") &&
       faState === "r2_deleted" && b2ok,
       conf.ms, `state=${faState} b2=${b2ok} usage=${conf.data.b2_usage}`);
@@ -3394,7 +3397,10 @@ let bad = rows.filter((x) => !x.ok);
       src3.includes("async function ensureArchive") && src3.includes("async function b2Open") &&
       src3.includes("REGEN_REQUIRED") && src3.includes("【通知】您的书已重新生成完成") &&
       src3.includes("领取码24小时内有效") && src3.includes("b2_archive.yml") &&
-      src3.includes('id="tab-archive"') && src3.includes("function loadArchive"),
+      src3.includes('id="tab-archive"') && src3.includes("function loadArchive") &&
+      !src3.includes("rgToggle") && !src3.includes("已有重新生成的领取码") &&
+      src3.includes("async function b2Head") && src3.includes("retry_failed") &&
+      src3.includes("重试失败归档") && src3.includes("正在后台处理"),
       undefined, "B2 签名/回源/重生成邮件/归档页");
   }
 
