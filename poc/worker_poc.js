@@ -1487,18 +1487,36 @@ async function b2FetchOnce(env, method, key, opts) {
   return fetch(t.url, { method, headers: t.headers });
 }
 async function b2Head(env, key) {
-  try {
-    const r = await b2FetchOnce(env, "HEAD", key, {});
-    return { ok: r.ok, status: r.status, size: Number(r.headers.get("content-length") || 0),
-             etag: String(r.headers.get("etag") || "").replace(/"/g, "") };
-  } catch (e) { return { ok: false, status: 0, error: String((e && e.message) || e).slice(0, 160) }; }
+  let last = { ok: false, status: 0, error: "b2 head failed" };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await b2FetchOnce(env, "HEAD", key, {});
+      const out = { ok: r.ok, status: r.status,
+                    size: Number(r.headers.get("content-length") || 0),
+                    etag: String(r.headers.get("etag") || "").replace(/"/g, "") };
+      if (r.ok || (r.status < 500 && r.status !== 429)) return out;
+      last = { ok: false, status: r.status, error: "b2 head " + r.status };
+    } catch (e) {
+      last = { ok: false, status: 0, error: String((e && e.message) || e).slice(0, 160) };
+    }
+    if (attempt < 2) await new Promise((ok) => setTimeout(ok, 400 + attempt * 600));
+  }
+  return last;
 }
 async function b2Delete(env, key) {
   if (!key) return { ok: true, status: 404 };
-  try {
-    const r = await b2FetchOnce(env, "DELETE", key, {});
-    return { ok: r.ok || r.status === 404, status: r.status };
-  } catch (e) { return { ok: false, status: 0, error: String((e && e.message) || e).slice(0, 160) }; }
+  let last = { ok: false, status: 0, error: "b2 delete failed" };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await b2FetchOnce(env, "DELETE", key, {});
+      if (r.ok || r.status === 404) return { ok: true, status: r.status };
+      last = { ok: false, status: r.status, error: "b2 delete " + r.status };
+    } catch (e) {
+      last = { ok: false, status: 0, error: String((e && e.message) || e).slice(0, 160) };
+    }
+    if (attempt === 0) await new Promise((ok) => setTimeout(ok, 300));
+  }
+  return last;
 }
 async function b2Open(env, key, range) {
   let lastErr = "";
@@ -1546,7 +1564,7 @@ async function archivePlan(env, opt) {
   if (manual) {
     if (ids.length) { where.push("f.id IN (" + ids.map(() => "?").join(",") + ")"); args.push(...ids); }
     if (bids.length) { where.push("f.book_id IN (" + bids.map(() => "?").join(",") + ")"); args.push(...bids); }
-    if (!ids.length && !bids.length) return { ok: false, error: "手动归档需指定书或文件" };
+    if (!ids.length && !bids.length && !o.retry_failed) return { ok: false, error: "手动归档需指定书或文件" };
   } else {
     if (!cfg.archive_enabled) return { ok: true, files: [], count: 0, bytes: 0 };
     where.push("(julianday('now')-julianday(f.created_at)) >= (CASE WHEN b.archive_mode='custom' AND b.archive_n_days IS NOT NULL THEN b.archive_n_days ELSE ? END)");
@@ -5958,6 +5976,9 @@ function renderBookPage(){
         api("/api/admin/archive/run", { method: "POST", body: { book_ids: [bid] } }).then(function(r){
           if (!r.data.ok) { toast(r.data.error || "触发失败", "err"); return; }
           toast("已触发归档任务，稍后刷新查看进度", "ok");
+          archiveRunOut("已触发，正在后台处理…", false);
+          setTimeout(function () { loadArchive(); }, 6000);
+          setTimeout(function () { loadArchive(); }, 20000);
         });
       });
     };
@@ -6466,12 +6487,15 @@ function renderArchive(d) {
       : '<div class="sub">没有失败的归档记录</div>';
     var rb = $("arRetryFail");
     if (rb) rb.onclick = function () {
-      rb.disabled = true;
+      rb.disabled = true; rb.textContent = "正在触发…";
       api("/api/admin/archive/run", { method: "POST", body: { retry_failed: true } }).then(function (r) {
-        rb.disabled = false;
-        if (!r.data.ok) { toast(r.data.error || "触发失败", "err"); return; }
-        toast("已触发重试失败归档", "ok"); archiveRunOut("已触发重试，稍后刷新", false);
-      }, function () { rb.disabled = false; toast("网络异常", "err"); });
+        if (!r.data.ok) { rb.disabled = false; rb.textContent = "重试失败归档"; toast(r.data.error || "触发失败", "err"); return; }
+        rb.textContent = "已触发，等待处理…";
+        toast("已触发重试失败归档", "ok");
+        archiveRunOut("已触发重试，正在后台处理…", false);
+        setTimeout(function () { loadArchive(); }, 6000);
+        setTimeout(function () { loadArchive(); }, 20000);
+      }, function () { rb.disabled = false; rb.textContent = "重试失败归档"; toast("网络异常", "err"); });
     };
   }
   var bs = d.books || [];
@@ -6593,7 +6617,9 @@ if ($("arBatch")) $("arBatch").onclick = function () {
   uiAsk({ title: "批量立即归档", html: "把所选的 " + ids.length + " 本书当前可归档成品立即上传到 B2？<br><br>先上传校验成功才删 R2；失败保留 R2 可重试。", ok: "立即归档", danger: false }, function () {
     api("/api/admin/archive/run", { method: "POST", body: { book_ids: ids } }).then(function (r) {
       if (!r.data.ok) { toast(r.data.error || "触发失败", "err"); return; }
-      toast("已触发 " + ids.length + " 本书的归档任务", "ok"); archiveRunOut("已触发，稍后刷新", false);
+      toast("已触发 " + ids.length + " 本书的归档任务", "ok"); archiveRunOut("已触发，正在后台处理…", false);
+      setTimeout(function () { loadArchive(); }, 6000);
+      setTimeout(function () { loadArchive(); }, 20000);
     });
   });
 };
@@ -11171,14 +11197,6 @@ function homePage(opt) {
     <button class="btn ghost hide" id="otpBtn" type="button">发送领取码到 QQ 邮箱</button>
     <div class="sub hide" id="otpHint" aria-live="polite"></div>
     <button class="btn" id="go">领取</button>
-    <button type="button" class="btn ghost" id="rgToggle" style="background:#eef1f6;border:0;border-radius:12px;padding:12px;width:100%;margin-top:10px;font-size:14px;color:#2b2b30">已有重新生成的领取码？点这里输入</button>
-    <div id="rgPanel" class="hide" style="margin-top:10px">
-      <label class="fld"><span>重新生成的 6 位领取码</span>
-        <input id="rgCode" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="请输入邮件里的 6 位领取码">
-      </label>
-      <button type="button" class="btn" id="rgGo" style="background:#0a8f4a">用重新生成的领取码下载</button>
-      <div id="rgOut" class="sub" style="margin-top:8px;line-height:1.6"></div>
-    </div>
     <div id="out" aria-live="polite"></div>
     <div id="pageToast" class="hide" role="status" aria-live="polite"
          style="margin-top:10px;border-radius:12px;padding:10px 12px;font-size:13px;line-height:1.6"></div>
@@ -11808,9 +11826,27 @@ var OPT = ${optJson};
     if (param.indexOf("grant=") === 0) LAST_GRANT = decodeURIComponent(param.slice(6));
     out.className = ""; out.textContent = "正在查询…";
     CLAIMING = true; go.disabled = true; go.textContent = "查询中…";
-    getJSON("/api/claim?qq=" + encodeURIComponent($("qq").value.replace(/\s/g, "")) +
+    var qq0 = ($("qq").value || "").replace(/\s/g, "");
+    getJSON("/api/claim?qq=" + encodeURIComponent(qq0) +
             "&" + param + "&book_id=" + (BOOK.id || 1))
-      .then(renderClaim)
+      .then(function (rr) {
+        /* 非邮箱模式/普通领取失败时，也尝试把输入当重生成专用码校验一次 */
+        if (param.indexOf("code=") === 0 && !(rr.status === 200 && rr.data && rr.data.ready)) {
+          var code0 = decodeURIComponent(param.slice(5));
+          postJSON("/api/regen/verify", { qq: qq0, book_id: BOOK.id || 1, code: code0 }).then(function (r2) {
+            var d2 = r2.data || {};
+            if (r2.status === 200 && d2.ok && d2.regen_grant) {
+              getJSON("/api/claim?qq=" + encodeURIComponent(qq0) + "&book_id=" + (BOOK.id || 1) +
+                      "&regen_grant=" + encodeURIComponent(d2.regen_grant) +
+                      "&regen_task=" + encodeURIComponent(d2.task_id)).then(renderClaim);
+              return;
+            }
+            renderClaim(rr);
+          }, function () { renderClaim(rr); });
+          return;
+        }
+        renderClaim(rr);
+      })
       .catch(function () {
         CLAIMING = false; go.disabled = false; go.textContent = "领取";
         out.className = "bad"; out.textContent = "网络不通，请稍后重试";
@@ -11898,7 +11934,7 @@ var OPT = ${optJson};
       if (e.key === "Enter") { e.preventDefault(); if ($("go")) $("go").click(); }
     });
   });
-  var REGEN_POLL = 0, REGEN_GRANT = "", REGEN_TASK = "";
+  var REGEN_POLL = 0;
   function pollRegen(taskId, qq) {
     if (!taskId || !qq) return;
     if (REGEN_POLL) clearInterval(REGEN_POLL);
@@ -11919,34 +11955,6 @@ var OPT = ${optJson};
       });
     }, 5000);
   }
-  if ($("rgToggle")) $("rgToggle").onclick = function () {
-    var p = $("rgPanel"); if (p) p.classList.toggle("hide");
-  };
-  if ($("rgGo")) $("rgGo").onclick = function () {
-    var qq = ($("qq").value || "").replace(/\s/g, "");
-    var code = ($("rgCode").value || "").replace(/\D/g, "");
-    var out = $("rgOut");
-    if (!/^[0-9]{5,12}$/.test(qq)) { if (out) { out.className = "bad"; out.textContent = "请先在上方填写 5~12 位 QQ 号"; } return; }
-    if (!/^[0-9]{6}$/.test(code)) { if (out) { out.className = "bad"; out.textContent = "请输入 6 位领取码"; } return; }
-    if (out) { out.className = ""; out.textContent = "正在验证…"; }
-    $("rgGo").disabled = true;
-    postJSON("/api/regen/verify", { qq: qq, book_id: BOOK.id || 1, code: code }).then(function (r) {
-      var d = r.data || {};
-      if (!(r.status === 200 && d.ok && d.regen_grant)) {
-        $("rgGo").disabled = false;
-        if (out) { out.className = "bad"; out.textContent = d.error || "领取码不对或已失效"; }
-        return;
-      }
-      REGEN_GRANT = d.regen_grant; REGEN_TASK = d.task_id;
-      if (out) { out.className = "ok"; out.textContent = "验证通过，正在查询…"; }
-      getJSON("/api/claim?qq=" + encodeURIComponent(qq) + "&book_id=" + (BOOK.id || 1) +
-              "&regen_grant=" + encodeURIComponent(d.regen_grant) +
-              "&regen_task=" + encodeURIComponent(d.task_id)).then(function (rr) {
-        $("rgGo").disabled = false;
-        renderClaim(rr);
-      });
-    });
-  };
   $("go").onclick = function () {
     if (CLAIMING) return;
     var qq = ($("qq").value || "").replace(/\s/g, "");
@@ -11976,9 +11984,27 @@ var OPT = ${optJson};
           doClaim("grant=" + encodeURIComponent(d.grant));
           return;
         }
-        CLAIMING = false; go.disabled = false; go.textContent = "领取";
-        out.className = "bad";
-        out.textContent = d.error || "领取码不对或已过期";
+        /* 2026-12-30：重生成专用码也填在同一个「领取码」输入框：
+         * 邮箱领取码不认时，再按重生成码校验，成功后走同一套领取展示（不再单独放按钮/入口）。 */
+        postJSON("/api/regen/verify", { qq: qq, book_id: BOOK.id || 1, code: code }).then(function (r2) {
+          var d2 = r2.data || {};
+          if (r2.status === 200 && d2.ok && d2.regen_grant) {
+            out.className = ""; out.textContent = "正在查询…";
+            getJSON("/api/claim?qq=" + encodeURIComponent(qq) + "&book_id=" + (BOOK.id || 1) +
+                    "&regen_grant=" + encodeURIComponent(d2.regen_grant) +
+                    "&regen_task=" + encodeURIComponent(d2.task_id)).then(function (rr) {
+              renderClaim(rr);
+            });
+            return;
+          }
+          CLAIMING = false; go.disabled = false; go.textContent = "领取";
+          out.className = "bad";
+          var show2 = d2.error && d2.code && d2.code !== "BAD_CODE" && d2.code !== "NOT_FOUND";
+          out.textContent = show2 ? d2.error : (d.error || "领取码不对或已过期");
+        }, function () {
+          CLAIMING = false; go.disabled = false; go.textContent = "领取";
+          out.className = "bad"; out.textContent = d.error || "领取码不对或已过期";
+        });
       });
       return;
     }
