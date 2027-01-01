@@ -2925,6 +2925,8 @@ const ADMIN_HTML = `<!doctype html>
   .lnk{border:0;background:none;color:var(--brand);font-size:12px;padding:0 4px;cursor:pointer}
   .flab{display:block;font-size:12px;color:var(--sub);margin:10px 0 5px}
   .lkrow{display:flex;align-items:center;gap:8px;padding:8px 2px;border-top:1px solid var(--line)}
+  .lkrow>.mini,.lkrow>.dots{flex:0 0 auto}
+  .lkrow>.mini{white-space:nowrap}
   .lkrow:first-child{border-top:0}
   .lkrow.off{opacity:.45}
   .lkq{flex:1;min-width:0;display:flex;flex-direction:column}
@@ -2942,6 +2944,18 @@ const ADMIN_HTML = `<!doctype html>
   .cat-tools .steps button{padding:6px 8px;font-size:12px}
   .cat-tools .dots>summary{font-size:12px;padding:5px 9px;border:1px solid var(--line);border-radius:8px;background:#fff;white-space:nowrap}
   .cat-tools .dots{margin-left:auto}
+  /* 2027-01-01：左上「＋ 添加」的下拉菜单必须向右展开，手机 375px 才不会从左侧被裁掉 */
+  .cat-tools .cat-add .dotmenu{left:0;right:auto;max-width:calc(100vw - 24px)}
+  /* 打标版本多选（普通版默认全选；定制版只读提示走网盘） */
+  .verpick{border:1px solid var(--line);border-radius:10px;background:#fafafb;overflow:hidden;margin-top:6px}
+  .vpick{display:flex;align-items:center;gap:8px;padding:9px 10px;border-top:1px solid var(--line);
+         font-size:13px;margin:0;min-width:0;cursor:pointer;line-height:1.4}
+  .vpick:first-child{border-top:0}
+  .vpick input[type="checkbox"]{width:16px;height:16px;flex:0 0 16px;margin:0;padding:0}
+  .vpick .vpname{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .vpick .tag{flex:0 0 auto}
+  .vpick.off{background:#f5f4f1;color:var(--sub);cursor:default}
+  .vpick .vpnote{flex:0 0 auto;font-size:11px;color:var(--sub)}
   .cat-card{padding:9px 2px;border-top:1px solid var(--line);cursor:pointer}
   .cat-card:first-child{border-top:0}
   .cat-main{display:flex;gap:8px;align-items:flex-start;min-width:0}
@@ -2971,6 +2985,31 @@ const ADMIN_HTML = `<!doctype html>
   .cat-edit-tabs button{flex:1 1 0;padding:6px 4px;font-size:12px}
   .cat-edit-body{overflow:auto;padding:8px 14px;flex:1 1 auto;-webkit-overflow-scrolling:touch}
   .cat-edit-foot{border-top:1px solid var(--line);padding:10px 14px;flex:0 0 auto;background:#fff}
+  /* 2027-01-01：封面预览不能放进 .row（.row>*{flex:1} 会把图片拉宽成扁条） */
+  .ce-cover-row{display:flex;gap:10px;align-items:flex-start}
+  .ce-cover{width:72px;height:96px;flex:0 0 72px;object-fit:cover;border-radius:6px;background:#eee}
+  .ce-cover-none{width:72px;height:96px;flex:0 0 72px;display:flex;align-items:center;justify-content:center;
+                 text-align:center;background:#f2f0ea;border-radius:6px;font-size:10px;color:var(--sub)}
+  .ce-cover-ops{flex:1 1 auto;min-width:0}
+  .ce-cover-btns{display:flex;gap:6px;flex-wrap:wrap}
+  .ce-cover-btns .mini{flex:0 0 auto;white-space:nowrap}
+  /* 2027-01-01：归档与重打页 375px 表单（原 .row>*{flex:1} 导致标签/按钮换行错位） */
+  .ar-set{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px;align-items:center}
+  .ar-f{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--sub);margin:0;min-width:0}
+  .ar-f input[type="number"]{width:72px;flex:0 0 72px;padding:7px 8px;font-size:13px;height:34px}
+  .ar-f input[type="checkbox"]{width:16px;height:16px;flex:0 0 16px;margin:0;padding:0}
+  .ar-f.chk{grid-column:1 / -1}
+  .ar-act{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px}
+  .ar-act .btn{flex:0 0 auto;white-space:nowrap}
+  .ar-book{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 2px;border-top:1px solid var(--line)}
+  .ar-book:first-child{border-top:0}
+  .ar-book>.lkq{flex:1 1 140px;min-width:0}
+  .ar-book>.lkq b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+  .ar-bkctl{display:flex;flex-wrap:wrap;align-items:center;gap:6px;flex:1 1 100%;min-width:0;padding-left:22px}
+  .ar-bkctl select{flex:0 1 auto;width:auto;max-width:56%;padding:6px 8px;font-size:12px;height:32px}
+  .ar-bkctl input[type="number"]{flex:0 0 58px;width:58px;padding:6px 6px;font-size:12px;height:32px}
+  .ar-bkctl .lnk{flex:0 0 auto;white-space:nowrap;font-size:12px;padding:6px 2px}
+  @media(max-width:420px){ .ar-set{grid-template-columns:1fr} .ar-f.chk{grid-column:auto} }
   .pv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:4px}
   .pv-cell{position:relative;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#f2f0ea;aspect-ratio:3/4}
   .pv-cell img{width:100%;height:100%;object-fit:cover;display:block;cursor:zoom-in}
@@ -3603,14 +3642,14 @@ const ADMIN_HTML = `<!doctype html>
         <!-- 图片：封面 + 预览图 -->
         <div class="ce-pane hide" data-cepane="img">
           <label class="flab">封面（默认自动提取母本封面；也可上传替换）</label>
-          <div class="row" style="gap:8px;align-items:flex-start">
-            <img id="ceCoverImg" alt="" style="width:54px;height:72px;object-fit:cover;border-radius:5px;background:#eee;display:none">
-            <div id="ceCoverNone" class="sub" style="width:54px;height:72px;display:flex;align-items:center;justify-content:center;text-align:center;background:#f2f0ea;border-radius:5px;font-size:10px">暂无封面</div>
-            <div style="flex:1;min-width:0">
-              <div class="row" style="gap:6px;flex-wrap:wrap">
-                <button type="button" class="mini" id="ceCoverUp" style="white-space:nowrap">上传封面</button>
-                <button type="button" class="mini" id="ceExtract" style="white-space:nowrap">从母本重新提取</button>
-                <button type="button" class="mini" id="ceCoverClr" style="white-space:nowrap;color:var(--bad)">清除封面</button>
+          <div class="ce-cover-row">
+            <img id="ceCoverImg" class="ce-cover" alt="" style="display:none">
+            <div id="ceCoverNone" class="ce-cover-none">暂无封面</div>
+            <div class="ce-cover-ops">
+              <div class="ce-cover-btns">
+                <button type="button" class="mini" id="ceCoverUp">上传封面</button>
+                <button type="button" class="mini" id="ceExtract">从母本重新提取</button>
+                <button type="button" class="mini" id="ceCoverClr" style="color:var(--bad)">清除封面</button>
               </div>
               <div class="sub" id="ceExtractHint" style="margin-top:4px"></div>
             </div>
@@ -3842,8 +3881,8 @@ const ADMIN_HTML = `<!doctype html>
         <div class="mcell"><div class="mnum" id="mkTotal">0</div><div class="mlabel">应出成品</div></div>
         <div class="mcell"><div class="mnum" id="mkDone">0</div><div class="mlabel">已出成品</div></div>
       </div>
-      <label class="flab" style="margin-top:12px">用哪一版母本打</label>
-      <select id="batchVer"></select>
+      <label class="flab" style="margin-top:12px">用哪些版本母本打 <span class="sub" id="batchVerHint"></span></label>
+      <div id="batchVer" class="verpick"></div>
       <div class="sub" id="mkHint" style="margin-top:8px;line-height:1.7"></div>
       <button class="btn wide" id="doBatch">开始打标</button>
       <div id="batchOut"></div>
@@ -4075,14 +4114,14 @@ const ADMIN_HTML = `<!doctype html>
   <div id="tab-archive" class="hide">
     <div class="card">
       <h2>归档与重生成设置</h2>
-      <div class="row" style="flex-wrap:wrap;gap:10px">
-        <label class="sub"><input type="checkbox" id="arEnabled"> 开启自动归档</label>
-        <label class="sub">默认 N 天 <input id="arDays" type="number" min="1" max="365" style="width:76px"></label>
-        <label class="sub"><input type="checkbox" id="arRegen"> 开启清理后自动重生成</label>
+      <div class="ar-set">
+        <label class="ar-f chk"><input type="checkbox" id="arEnabled"> 开启自动归档</label>
+        <label class="ar-f chk"><input type="checkbox" id="arRegen"> 开启清理后自动重生成</label>
+        <label class="ar-f">默认 N 天 <input id="arDays" type="number" min="1" max="365"></label>
+        <label class="ar-f">每书每日重生成次数 <input id="arRegenDaily" type="number" min="1" max="20"></label>
+        <label class="ar-f">重生成码有效小时 <input id="arRegenHours" type="number" min="1" max="168"></label>
       </div>
-      <div class="row" style="flex-wrap:wrap;gap:10px">
-        <label class="sub">每书每日重生成次数 <input id="arRegenDaily" type="number" min="1" max="20" style="width:68px"></label>
-        <label class="sub">重生成码有效小时 <input id="arRegenHours" type="number" min="1" max="168" style="width:68px"></label>
+      <div class="ar-act">
         <button class="btn sm" id="arSave">保存全局设置</button>
         <span class="sub" id="arSaveOut"></span>
       </div>
@@ -4489,8 +4528,9 @@ function switchTab(which){
   (PANES[which] || []).forEach(function(pane){ $("tab-" + pane).classList.remove("hide"); });
   /* 2026-12-26：只有依赖「当前书」的三类页保留当前书条；工作台/书单/联系人/邮件/口令/系统信息都不挂，
    * 避免在不相关页占首屏，也避免被误解成全局范围。 */
+  /* 2027-01-01：分享链接管理是全站链接列表，不依赖当前书，不再显示全局当前书条（测试报告审计7）。 */
   if ($("bookBar")) $("bookBar").classList.toggle("hide",
-    !(which === "books" || which === "codes" || which === "share"));
+    !(which === "books" || which === "codes"));
   var t = TITLES[which] || ["", ""];
   $("pageTitle").textContent = t[0];
   $("pageSub").textContent = t[1];
@@ -4691,7 +4731,7 @@ function loadBooks(){
       $("shBook").value = String(S.bookId);
     }
     fillShareForm();
-    fillVersionSelect("tryVer"); fillVersionSelect("batchVer");
+    fillVersionSelect("tryVer");
     renderCodeWin();
     syncBookBar();
     /* ① 书卡与顶部 chip 也要跟着刷新：它们依赖 S.books，早于 loadBooks 渲染会是空的 */
@@ -4721,7 +4761,7 @@ function setBook(id){
   /* 换书必须同步刷新"用哪一版母本"两个下拉。
    * 否则试打/批量还停在上本书的版本 id，提交后后端报"版本不属于这本书"，
    * 而界面上看不出任何异常（真实踩过）。 */
-  fillVersionSelect("tryVer"); fillVersionSelect("batchVer");
+  fillVersionSelect("tryVer");
   syncBookBar();
   closeBbMenu();
   fillShareForm();
@@ -5541,11 +5581,14 @@ function loadLinks(){
         /* 2026-12-12 运营反馈「到期链接的改期按钮不见了」：
          * 上一版把 dead（过期/作废）行的勾选、改期、取消分享一起隐藏了。
          * 到期链接恰恰最需要「改期」来续上——现在只对 dead 隐藏勾选与「取消分享」，
-         * 改期与删除始终保留。作废的链改期不会复活（后端 PATCH 不动 revoked）。 */
+         * 改期与删除始终保留。作废的链改期不会复活（后端 PATCH 不动 revoked）。
+         * 2027-01-01：每行主操作压到 ≤3（复制/改期/更多▾），取消分享与删除收进更多（测试报告审计4）。 */
         '<button class="mini" data-lkexp="' + x.id + '" data-e="' + esc(x.exp || "") + '">' +
           (dead ? "改期续上" : "改期") + '</button>' +
-        (dead ? '' : '<button class="mini bad" data-lkcancel="' + x.id + '">取消分享</button>') +
-        '<button class="mini" data-lkdel="' + x.id + '">删除</button>' +
+        '<details class="dots lk-more"><summary>更多 ▾</summary><div class="dotmenu">' +
+          (dead ? '' : '<button type="button" data-lkcancel="' + x.id + '">取消分享</button>') +
+          '<button type="button" class="bad" data-lkdel="' + x.id + '">删除</button>' +
+        '</div></details>' +
       '</div>';
     }).join("") + (list.length > 80
       ? '<div class="sub" style="margin-top:6px">只显示最近 80 条，共 ' + list.length + ' 条</div>' : "");
@@ -6503,19 +6546,21 @@ function renderArchive(d) {
     $("arBooks").innerHTML = bs.length ? bs.map(function (b) {
       var mode = String(b.archive_mode || "inherit");
       var days = (b.archive_n_days == null || b.archive_n_days === "") ? "" : String(b.archive_n_days);
-      return '<div class="lkrow" style="flex-wrap:wrap;gap:6px;padding:6px 0">' +
-        '<label class="sub" style="min-width:22px"><input type="checkbox" data-arbook="' + b.id + '"></label>' +
-        '<div class="lkq" style="min-width:120px"><b>#' + b.id + ' ' + esc(b.title) + '</b>' +
+      return '<div class="ar-book">' +
+        '<label class="sub" style="flex:0 0 auto;margin:0"><input type="checkbox" data-arbook="' + b.id + '" style="width:16px;height:16px;margin:0;padding:0"></label>' +
+        '<div class="lkq"><b title="#' + b.id + ' ' + esc(b.title) + '">#' + b.id + ' ' + esc(b.title) + '</b>' +
           '<span class="sub">成品 ' + (b.total_files || 0) + ' · 已归档 ' + (b.archived_files || 0) +
           ((b.failed_files || 0) ? (' · <span class="bad">失败 ' + b.failed_files + '</span>') : '') + '</span></div>' +
-        '<select data-armode="' + b.id + '" style="height:30px;width:auto;font-size:12px;padding:0 6px">' +
-          '<option value="inherit"' + (mode === "inherit" ? " selected" : "") + '>跟随全局</option>' +
-          '<option value="off"' + (mode === "off" ? " selected" : "") + '>单独关闭归档</option>' +
-          '<option value="custom"' + (mode === "custom" ? " selected" : "") + '>自定义天数</option></select>' +
-        '<input data-ardays="' + b.id + '" type="number" min="1" max="365" value="' + esc(days) + '" placeholder="N" style="height:30px;width:58px;font-size:12px"' + (mode === "custom" ? "" : " disabled") + '>' +
-        '<span class="sub">天</span>' +
-        '<button class="lnk" data-arsave="' + b.id + '">保存</button>' +
-        '<button class="lnk" data-ararch="' + b.id + '">立即归档</button>' +
+        '<div class="ar-bkctl">' +
+          '<select data-armode="' + b.id + '">' +
+            '<option value="inherit"' + (mode === "inherit" ? " selected" : "") + '>跟随全局</option>' +
+            '<option value="off"' + (mode === "off" ? " selected" : "") + '>单独关闭归档</option>' +
+            '<option value="custom"' + (mode === "custom" ? " selected" : "") + '>自定义天数</option></select>' +
+          '<input data-ardays="' + b.id + '" type="number" min="1" max="365" value="' + esc(days) + '" placeholder="N"' + (mode === "custom" ? "" : " disabled") + '>' +
+          '<span class="sub">天</span>' +
+          '<button class="lnk" data-arsave="' + b.id + '">保存</button>' +
+          '<button class="lnk" data-ararch="' + b.id + '">立即归档</button>' +
+        '</div>' +
       '</div>';
     }).join("") : '<div class="empty">还没有书</div>';
   }
@@ -6909,7 +6954,9 @@ function ppRender() {
   $("ppSelBar").classList.toggle("hide", n === 0 && PP.list.length === 0);
   $("ppSelN").textContent = "已选 " + n + " 人" + (n > PP.list.length ? "（含其它页）" : "");
   $("ppCopySel").disabled = n === 0;
-  $("ppAll").checked = PP.list.length > 0 && PP.list.every(function (x) { return PP.sel[x.qq]; });
+  var visPpSel = PP.list.filter(function (x) { return PP.sel[x.qq]; }).length;
+  $("ppAll").checked = PP.list.length > 0 && visPpSel === PP.list.length;
+  $("ppAll").indeterminate = visPpSel > 0 && visPpSel < PP.list.length;
   ppEffBar();
 }
 
@@ -7260,50 +7307,84 @@ $("ppCopySel").onclick = function () {
  * 读者领取时只拿直链，不在领取接口里现打（那是让读者等几分钟的根因）。 */
 function mkNum(id, v) { var el = $(id); if (el) el.textContent = String(v); }
 
-function renderMarkStep() {
+function batchVerSplit(b) {
+  var vs = (b && b.versions) || [];
+  var cur = vs.filter(function (v) { return v.is_current; });
+  return {
+    norm: cur.filter(function (v) { return String(v.kind || "revision") !== "custom"; }),
+    cust: cur.filter(function (v) { return String(v.kind || "revision") === "custom"; }),
+  };
+}
+function batchVerSel() {
+  var out = [];
+  Array.prototype.forEach.call(document.querySelectorAll("#batchVer input[data-bv]:checked"), function (x) {
+    out.push(Number(x.getAttribute("data-bv")));
+  });
+  return out;
+}
+function batchVerCounts() {
   var b = currentBook() || findBook(S.bookId) || null;
-  var sel = $("batchVer");
-  if (sel) {
-    var vs = (b && b.versions) || [];
-    var cur = vs.filter(function (v) { return v.is_current; });
-    var use = cur.length ? cur : vs;
-    sel.innerHTML = '<option value="0">全部版本（' + (use.length || 1) + ' 个）</option>' +
-      use.map(function (v) {
-        return '<option value="' + v.id + '">' + esc(verName(v)) + '</option>';
-      }).join("");
-    sel.value = "0";
-  }
-  var vers = 0;
-  if (b) {
-    var cur2 = (b.versions || []).filter(function (v) { return v.is_current; });
-    vers = cur2.length || (b.versions || []).length || (b.size ? 1 : 0);
-  }
+  var sel = batchVerSel();
+  var nv = sel.length;
   fillVersionSelect("tryVer");
-  mkNum("mkVers", vers);
+  mkNum("mkVers", nv);
   ppTarget().then(function (t) {
     var n = (t.qqs || []).length;
     mkNum("mkPeople", n);
-    mkNum("mkTotal", n * vers);
-    if ($("mkSum")) $("mkSum").textContent = (n && vers)
-      ? (n + " 人 × " + vers + " 个版本 = " + (n * vers) + " 份") : "";
+    mkNum("mkTotal", n * nv);
+    if ($("mkSum")) $("mkSum").textContent = (n && nv)
+      ? (n + " 人 × " + nv + " 个版本 = " + (n * nv) + " 份") : (nv ? "" : "未勾选版本");
     refreshMarkDone();
     validateGenBtn();
   }, function () { /* 目标读不到就不写数，别显示假的 0 */ });
-  if (MARK.plan && $("mkProg")) {
-    $("mkProg").classList.remove("hide");
-    markPaint(Number(($("mpDone") || {}).textContent) || 0, MARK.total, "打标中 · 后台在跑");
-  }
   var hint = $("mkHint");
   if (hint) {
     var base = !b ? "先在 ① 选一本书"
       : (!b.size && !(b.versions || []).length ? "这本书还没有母本，先去「书籍管理 → 母本管理」上传"
-      : "打标会逐个生成成品并存进 R2。同一批人重复点不会重复计费：已存在的成品会跳过。");
+      : "打标会按勾选的版本逐个生成成品并存进 R2。同一批人重复点不会重复计费：已存在的成品会跳过；定制版默认走网盘，不在这里打标。");
     hint.textContent = base;
     /* 范围没设就放量，等于"拿到链接的任何 QQ 都能领"。这里必须先说清楚。 */
     if (b && dvScopeOpen(b)) {
       hint.innerHTML = '<span class="bad">⚠ 领取范围是「不限」：拿到链接的任何 QQ 都能领。</span><br>'
         + "要只给 ② 选的分组，回 ② 点「设为本书领取范围」。<br>" + esc(base);
     }
+  }
+}
+function renderMarkStep() {
+  var b = currentBook() || findBook(S.bookId) || null;
+  var box = $("batchVer");
+  if (box) {
+    var sp = batchVerSplit(b);
+    var all = sp.norm.concat(sp.cust);
+    if (!all.length) {
+      box.innerHTML = '<div class="sub" style="padding:9px 10px">（这本书还没有母本）</div>';
+    } else {
+      /* 普通版默认全选（= 当前分享中所有可领版本）；定制版只展示、不可勾选（默认走网盘）。 */
+      var h = sp.norm.map(function (v) {
+        return '<label class="vpick"><input type="checkbox" data-bv="' + v.id + '" checked>' +
+          '<span class="vpname">' + esc(verName(v)) + '</span>' +
+          '<span class="tag on">普通版</span></label>';
+      }).join("");
+      h += sp.cust.map(function (v) {
+        return '<label class="vpick off"><input type="checkbox" disabled>' +
+          '<span class="vpname">' + esc(verName(v)) + '</span>' +
+          '<span class="tag">定制版</span><span class="vpnote">走网盘，不在这里打标</span></label>';
+      }).join("");
+      box.innerHTML = h;
+      Array.prototype.forEach.call(box.querySelectorAll("input[data-bv]"), function (x) {
+        x.onchange = function () { batchVerCounts(); };
+      });
+    }
+    if ($("batchVerHint")) {
+      $("batchVerHint").textContent = sp.norm.length
+        ? (sp.norm.length > 1 ? ("默认全选普通版 " + sp.norm.length + " 个，可按需只勾其中一版或多版") : "默认勾选当前分享版本")
+        : (sp.cust.length ? "只有定制版：走网盘发放" : "");
+    }
+  }
+  batchVerCounts();
+  if (MARK.plan && $("mkProg")) {
+    $("mkProg").classList.remove("hide");
+    markPaint(Number(($("mpDone") || {}).textContent) || 0, MARK.total, "打标中 · 后台在跑");
   }
 }
 
@@ -8270,8 +8351,13 @@ $("doBatch").onclick = function () {
             (PP.src === "group" ? "先选一个分组" : "名单里没有人"), "err");
       return;
     }
-    var vsel = Number(($("batchVer") || {}).value) || 0;
-    var vcount = vsel ? 1 : ((bk.versions || []).filter(function (v) { return v.is_current; }).length || 1);
+    var vids = batchVerSel();
+    if (!vids.length) {
+      btn.disabled = false;
+      toast("先勾选要打标的版本（定制版请走网盘）", "err");
+      return;
+    }
+    var vcount = vids.length;
     /* 不用原生 confirm：内嵌浏览器 / 部分微信 webview 会直接吞掉它（返回 false），
      * 表现就是"点了开始打标毫无反应"（运营反馈）。自绘确认框一定看得见。 */
     uiAsk({
@@ -8283,10 +8369,10 @@ $("doBatch").onclick = function () {
       /* 取消也要把按钮放回来：之前只有"确定"分支会 submit，
        * 用户点取消后按钮永远灰着，只能刷新（2026-11-30 反馈）。 */
       onCancel: function () { btn.disabled = false; btn.textContent = "开始打标"; },
-    }, function () { submit(qqs, vsel); });
+    }, function () { submit(qqs, vids); });
   }, function () { btn.disabled = false; });
 
-  function submit(qqs, vsel) {
+  function submit(qqs, vids) {
     btn.disabled = true;
     /* 2026-12-19：一次提交太多会撞 Workers 50 子请求上限（每批 1 次 dispatch）。
      * 以前后端静默 slice(0,200) 砍人，229 只打 200。现在前端按 150 人一批自动拆、
@@ -8310,7 +8396,7 @@ $("doBatch").onclick = function () {
       }
       $("batchOut").innerHTML = '<div class="sub">提交中…第 ' + (idx + 1) + '/' + parts.length + ' 批</div>';
       api("/api/wm/jobs", { method: "POST",
-        body: { book_id: S.bookId, qqs: parts[idx], version_id: vsel } }).then(function (r) {
+        body: { book_id: S.bookId, qqs: parts[idx], version_ids: vids } }).then(function (r) {
         var d = r.data || {};
         idx++;
         if (d.plan_id) {
@@ -8404,26 +8490,70 @@ function renderMarkGaps() {
 function fillGaps(d) {
   var btn = $("mkFill");
   if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
-  var jobs = d.by_version.filter(function (v) { return v.missing.length; }).map(function (v) {
-    return api("/api/wm/jobs", { method: "POST",
-      body: { book_id: S.bookId, qqs: v.missing, version_id: v.version_id } });
-  });
-  Promise.all(jobs).then(function (rs) {
-    var pid = "";
-    rs.forEach(function (x) { if ((x.data || {}).plan_id) pid = x.data.plan_id; });
+  var vs = (d.by_version || []).filter(function (v) { return (v.missing || []).length; });
+  if (!vs.length) { renderMarkGaps(); return; }
+  /* 一次提交所有缺口版本：后端按 version_ids 建一个 plan_id，避免多版本各发一次
+   * 在手机弱网下一半成功一半失败、提示"失败"其实已成功。后端还会跳过已在队列的份。 */
+  var vids = vs.map(function (v) { return Number(v.version_id); });
+  var seen = {}, qqs = [];
+  vs.forEach(function (v) { (v.missing || []).forEach(function (q) {
+    q = String(q); if (!seen[q]) { seen[q] = 1; qqs.push(q); }
+  }); });
+  var totalMissing = Number(d.missing || 0);
+  function showOk(pid, actual) {
+    var n = Number(actual || totalMissing || 0);
     toast("已提交补打，" + (pid ? "进度在下面" : "稍候看成品数"), "ok");
-    /* 不能立刻重算缺口（批次还在排队，算出来还是那 5 份，
-     * 运营会以为"点了没生效"）。先把黄条换成进行中，等终态再刷新。 */
     var box = $("mkGap");
     if (box) {
       box.className = "";
-      box.innerHTML = '<div class="banner info" style="margin:0">已提交补打 ' + d.missing +
+      box.innerHTML = '<div class="banner info" style="margin:0">已提交补打 ' + n +
         ' 份，正在排队；跑完这里会自动变成"已打齐"。</div>';
     }
     if (pid) pollMark(pid, $("doBatch"), null, true);
-  }, function () {
-    toast("补打提交失败，稍后再试", "err");
+    else setTimeout(renderMarkGaps, 2500);
+  }
+  function recover() {
+    /* POST 可能因移动网络中断拿不到响应，但后台其实已建好批次：
+     * 查一下正在进行的计划，别把已成功的提交报成失败。 */
+    return api("/api/admin/mark/active").then(function (r) {
+      var a = (r.data || {}).active;
+      if (a && a.plan_id && Number(a.book_id) === Number(S.bookId)) return a.plan_id;
+      return "";
+    }, function () { return ""; });
+  }
+  function fail() {
     if (btn) { btn.disabled = false; btn.textContent = "重试补打"; }
+    var box = $("mkGap");
+    if (box) {
+      box.className = "";
+      box.innerHTML = '<div class="banner warn" style="margin:0"><b>补打提交未确认</b>（可能是网络中断，后台可能已开始）。' +
+        '<br><button class="btn sm ghost" id="mkFill" style="margin-top:8px">重新检查 / 重试补打</button></div>';
+      if ($("mkFill")) $("mkFill").onclick = function () { renderMarkGaps(); };
+    }
+    toast("提交结果未确认，正在重新检查…", "err");
+    setTimeout(function () { renderMarkGaps(); }, 1500);
+  }
+  api("/api/wm/jobs", { method: "POST",
+    body: { book_id: S.bookId, qqs: qqs, version_ids: vids } }).then(function (r) {
+    var jd = r.data || {};
+    if (!jd.plan_id && !jd.ok) {
+      if (jd.code === "TOO_MANY" || jd.code === "CUSTOM_VERSION") {
+        if (btn) { btn.disabled = false; btn.textContent = "补打这 " + totalMissing + " 份"; }
+        toast(jd.error || "补打提交失败", "err");
+        return;
+      }
+      recover().then(function (pid) {
+        if (pid) showOk(pid, jd.per_person);
+        else fail();
+      });
+      return;
+    }
+    showOk(jd.plan_id || "", jd.per_person);
+  }, function () {
+    recover().then(function (pid) {
+      if (pid) showOk(pid);
+      else fail();
+    });
   });
 }
 
@@ -8678,9 +8808,9 @@ function catPayMode() {
 function catCoverShow() {
   var u = CAT.cover || "";
   var busy = !!CAT.coverBusy;
-  if ($("ceCoverImg")) { $("ceCoverImg").style.display = (u && !busy) ? "" : "none"; if (u) $("ceCoverImg").src = u; }
+  if ($("ceCoverImg")) { $("ceCoverImg").style.display = (u && !busy) ? "block" : "none"; if (u) $("ceCoverImg").src = u; }
   if ($("ceCoverNone")) {
-    $("ceCoverNone").style.display = (u && !busy) ? "none" : "";
+    $("ceCoverNone").style.display = (u && !busy) ? "none" : "flex";
     $("ceCoverNone").textContent = busy ? "提取中…" : "暂无封面";
   }
 }
@@ -15768,32 +15898,50 @@ export default {
                      error: `books 表里没有 book_id=${bookId}` }, 400, origin);
         }
         /* 打标必须能指定母本版本。之前只认 books.r2_key（=最后上传那版），
-         * 想给 Kindle 版打标只能重传它 —— 这是"分发有版本、引擎没版本"的根因。 */
-        const verId = await pickVersion(env, bookId, b.version_id);
-        if (verId === undefined) {
-          return j({ ok: false, error: "指定的版本不属于这本书" }, 400, origin);
+         * 想给 Kindle 版打标只能重传它 —— 这是"分发有版本、引擎没版本"的根因。
+         * 2027-01-01：支持 version_ids 多选（前端默认勾选所有当前普通版）；
+         * 定制版（kind=custom）一律不参与普通批量打标，只走网盘。 */
+        const hasVids = Array.isArray(b.version_ids);
+        const vidsIn = hasVids
+          ? [...new Set(b.version_ids.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))]
+          : [];
+        if (hasVids && !vidsIn.length) {
+          return j({ ok: false, error: "请至少选择一个要打标的版本" }, 400, origin);
+        }
+        if (!hasVids) {
+          const verId = await pickVersion(env, bookId, b.version_id);
+          if (verId === undefined) {
+            return j({ ok: false, error: "指定的版本不属于这本书" }, 400, origin);
+          }
         }
         const sim = inject(env, b.simulate);
         const planId = crypto.randomUUID();
 
-        /* 多格式/多版本的书：**每个版本都要打**（运营原话：同批次一起上传打标）。
-         * 之前只打 b.version_id 那一版，多格式书永远缺版本。
-         * 不指定版本 = 所有 is_current 版本；一个版本都没有的老书退回 books.r2_key(null)。
-         * 每个版本独立分批、独立 dispatch（workflow 只认单版本母本），
-         * 前端按 plan_id 汇总，阅感仍是"一次提交"。 */
-        const verRows = b.version_id
-          ? rowsToObjs(await sql(env,
-              `SELECT id,version_no,label,kind FROM book_versions WHERE id=? AND book_id=?`,
-              [Number(b.version_id), bookId]))
-          : rowsToObjs(await sql(env,
-              `SELECT id,version_no,label,kind FROM book_versions
-                WHERE book_id=? AND is_current=1 AND kind<>'custom' ORDER BY version_no`, [bookId]));
-        if (b.version_id && !verRows.length) {
-          return j({ ok: false, error: "指定的版本不属于这本书" }, 400, origin);
+        /* 多格式/多版本的书：每个勾选的版本独立分批、独立 dispatch
+         * （workflow 只认单版本母本），前端按 plan_id 汇总，阅感仍是"一次提交"。
+         * 不指定版本 = 所有 is_current 普通版；没有版本的老书退回 books.r2_key(null)。 */
+        let verRows;
+        if (hasVids) {
+          const ph = vidsIn.map(() => "?").join(",");
+          verRows = rowsToObjs(await sql(env,
+            `SELECT id,version_no,label,kind FROM book_versions
+              WHERE book_id=? AND id IN (${ph}) ORDER BY version_no`, [bookId, ...vidsIn]));
+          if (verRows.length !== vidsIn.length) {
+            return j({ ok: false, error: "指定的版本不属于这本书" }, 400, origin);
+          }
+        } else if (b.version_id) {
+          verRows = rowsToObjs(await sql(env,
+            `SELECT id,version_no,label,kind FROM book_versions WHERE id=? AND book_id=?`,
+            [Number(b.version_id), bookId]));
+          if (!verRows.length) return j({ ok: false, error: "指定的版本不属于这本书" }, 400, origin);
+        } else {
+          verRows = rowsToObjs(await sql(env,
+            `SELECT id,version_no,label,kind FROM book_versions
+              WHERE book_id=? AND is_current=1 AND kind<>'custom' ORDER BY version_no`, [bookId]));
         }
-        if (b.version_id && verRows[0] && verRows[0].kind === "custom") {
+        if (verRows.some((v) => String(v.kind || "") === "custom")) {
           return j({ ok: false, code: "CUSTOM_VERSION",
-                     error: "定制版不参与普通批量打标，请到「按人发书 → 发网盘」发放" }, 400, origin);
+                     error: "定制版只走网盘，不参与普通批量打标；请取消勾选定制版" }, 400, origin);
         }
         const planVers = verRows.length
           ? verRows.map((v) => ({ id: Number(v.id), no: Number(v.version_no),
@@ -15804,8 +15952,9 @@ export default {
          * 根因：成品 key 是 out/{batch_id}/{wid}.epub，batch_id 每次都新 → 重复打标写新对象、
          * files 行被 UPSERT 覆盖，旧 R2 对象变孤儿（"其它"已堆 384 个、8.4G 快满）。
          * 这里按「人 × 版本」精确跳过：某人这个版本已有成品就不再打，只打他缺的版本。 */
-        let skippedDone = 0;
+        let skippedDone = 0, skippedBusy = 0;
         const doneSet = new Set();
+        const busySet = new Set();
         {
           const vids = planVers.map((v) => v.id).filter(Boolean);
           if (vids.length) {
@@ -15815,6 +15964,19 @@ export default {
                 WHERE admin_id=? AND book_id=? AND version_id IN (${ph})`,
               [adminId, bookId, ...vids]));
             for (const r of done) doneSet.add(String(r.qq) + "|" + Number(r.version_id));
+            /* 2027-01-01：已在队列/正在跑的批次里同「人 × 版本」不再重复建批次：
+             * 补打遇到弱网重试、或运营连点，都不会重复打标。 */
+            const act = rowsToObjs(await sql(env,
+              `SELECT qqs, version_id FROM wm_batches
+                WHERE admin_id=? AND book_id=? AND status IN ('queued','running')
+                  AND IFNULL(plan_id,'')<>''`, [adminId, bookId]));
+            for (const a of act) {
+              const vid = Number(a.version_id || 0);
+              if (!vid || !vids.includes(vid)) continue;
+              let arr = [];
+              try { arr = JSON.parse(a.qqs || "[]"); } catch (_) { arr = []; }
+              for (const q of arr) busySet.add(String(q) + "|" + vid);
+            }
           }
         }
 
@@ -15830,9 +15992,11 @@ export default {
         const all = [];
         for (const v of planVers) {
           const mine = [];
-          /* 这个版本只打"还没出成品"的人（已有成品跳过，不再重复产出） */
-          const vq = v.id ? qqs.filter((q) => !doneSet.has(q + "|" + Number(v.id))) : qqs;
-          skippedDone += qqs.length - vq.length;
+          /* 这个版本只打"还没出成品、也没在队列里"的人（已有成品/进行中跳过） */
+          const vq0 = v.id ? qqs.filter((q) => !doneSet.has(q + "|" + Number(v.id))) : qqs;
+          const vq = v.id ? vq0.filter((q) => !busySet.has(q + "|" + Number(v.id))) : vq0;
+          skippedDone += qqs.length - vq0.length;
+          skippedBusy += vq0.length - vq.length;
           for (let i = 0; i < vq.length; i += CHUNK) {
             const part = vq.slice(i, i + CHUNK);
             const batchId = crypto.randomUUID();
@@ -15848,9 +16012,12 @@ export default {
         /* 全部已有成品 → 不建批次、不烧 GitHub 额度，直接告诉运营 */
         if (!all.length) {
           return j({ ok: true, plan_id: null, batches: [], versions: [],
-                     skipped_existing: skippedDone,
-                     message: "所选的人在这些版本上都已经有成品，无需重复打标（已跳过 " +
-                              skippedDone + " 份）" }, 200, origin);
+                     skipped_existing: skippedDone, skipped_busy: skippedBusy,
+                     message: skippedBusy
+                       ? ("所选的人在这些版本上已经在打标队列中，无需重复提交（进行中 " +
+                          skippedBusy + " 份，已有成品 " + skippedDone + " 份）")
+                       : ("所选的人在这些版本上都已经有成品，无需重复打标（已跳过 " +
+                          skippedDone + " 份）") }, 200, origin);
         }
         /* Cloudflare Workers 免费版单次请求 50 个子请求上限：1 次 pipeline insert +
          * N 次 dispatch + 1 次失败回写。N 超过 40 必定被掐断（以前是"打一半静默丢"）。
@@ -15915,6 +16082,7 @@ export default {
           /* 实际要打的份数（已剔除已有成品的）；skipped_existing 让前端能说清"跳过了多少" */
           per_person: all.reduce((a, x) => a + x.part.length, 0),
           skipped_existing: skippedDone,
+          skipped_busy: skippedBusy,
           batches,
           version_id: verRows.length === 1 ? Number(verRows[0].id) : (verRows.length ? undefined : null),
         }, 200, origin);
@@ -16725,6 +16893,14 @@ export default {
         const fa = rowsToObjs(await sql(env, "SELECT * FROM file_archive WHERE file_id=?", [fid]))[0];
         const f = rowsToObjs(await sql(env, "SELECT * FROM files WHERE id=?", [fid]))[0];
         if (!fa || !f) return j({ ok: false, error: "归档记录不存在" }, 404, origin);
+        /* 2027-01-01（测试报告 67.7）：confirm 必须幂等。Actions 对 5xx 重试时，
+         * 首次可能其实已成功、只是响应丢了；再次 confirm 绝不能把 b2_usage 再加一遍。 */
+        if (String(fa.state || "") === "r2_deleted") {
+          const cfg0 = await archCfg(env);
+          return j({ ok: true, idempotent: true, file_id: fid, state: "r2_deleted",
+                     bytes: Number(fa.bytes || 0), b2_usage: cfg0.b2_usage_bytes,
+                     rolling: null }, 200, origin);
+        }
         const b2key = String(b.b2_key || fa.b2_key || b2KeyOf(f.r2_key));
         const size = Number(b.bytes || fa.bytes || f.size || 0);
         const h = await b2Head(env, b2key);
@@ -16744,8 +16920,6 @@ export default {
             "UPDATE r2_usage SET bytes=MAX(0,bytes-?), objects=MAX(0,objects-1), updated_at=datetime('now') WHERE id=1",
             [size]);
         }
-        const cfg = await archCfg(env);
-        const newUsed = cfg.b2_usage_bytes + size;
         await sqlMany(env, [
           { q: `UPDATE file_archive
                    SET state='r2_deleted', b2_key=?, bytes=?, sha256=?, etag=?,
@@ -16753,12 +16927,18 @@ export default {
                        last_error='', updated_at=datetime('now')
                  WHERE file_id=?`, args: [b2key, size, String(b.sha256 || "").slice(0, 128),
                                           String(b.etag || h.etag || "").slice(0, 128), fid] },
-          { q: `INSERT INTO app_config(k,v,updated_at) VALUES('b2_usage_bytes',?,datetime('now'))
-                ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=datetime('now')`, args: [String(newUsed)] },
           { q: `INSERT INTO app_config(k,v,updated_at) VALUES('b2_usage_at',?,datetime('now'))
                 ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=datetime('now')`,
             args: [new Date().toISOString().slice(0, 19).replace("T", " ")] },
         ]);
+        /* 原子累加，避免并发 confirm 读-改-写丢增量 */
+        await sql(env,
+          `INSERT INTO app_config(k,v,updated_at) VALUES('b2_usage_bytes', ?, datetime('now'))
+           ON CONFLICT(k) DO UPDATE SET v=CAST(CAST(app_config.v AS INTEGER)+? AS TEXT),
+                                        updated_at=datetime('now')`,
+          [String(size), String(size)]);
+        const cfg = await archCfg(env);
+        const newUsed = cfg.b2_usage_bytes;
         let rolling = null;
         try { if (newUsed >= cfg.b2_soft_limit_bytes) rolling = await archiveRollingPurge(env); } catch (_) { /* 滚动清理失败不影响归档 */ }
         await auditLog(env, "archive.confirm", "file:" + fid,
