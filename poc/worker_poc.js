@@ -2411,7 +2411,7 @@ const CAT_PAGE_TPL = [
 '<header>休休书屋<small>书单 · 共 <span id="cnt">-</span> 本</small></header>',
 '<div class="tip">勾选书籍后自动计算金额 ｜ 免费书不计价 ｜ 打包组需集齐对应书目享打包价</div>',
 '<div class="search"><input id="q" placeholder="搜索书名 / 作者 / 类型"></div>',
-'<div class="chips" id="chips"></div>',
+'<div class="chips steps" id="chips"></div>',
 '<main id="main"><div class="empty">加载中…</div></main>',
 '<div id="calc"></div>',
 '<div class="hint"><div>1. 免费书勾选不计价</div><div>2. 打包组内书全部勾选才享打包价，未集齐按单本价累加</div><div>3. 不参与打包的书按单本价</div><div>4. 本页仅用于价格试算说明，不提供真实购买</div></div>',
@@ -2694,7 +2694,7 @@ const ADMIN_HTML = `<!doctype html>
   .trh-main .rc-line{display:flex;align-items:center;gap:6px;min-width:0}
   .trh .rc-sub{display:flex;gap:6px;min-width:0;overflow:hidden;white-space:nowrap}
   .trh .rc-sub>*{flex:none}
-  .trh .rc-sub .sub:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .trh .rc-sub .sub:last-child,.trh .rc-sub .meta:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis}
   .trh-main .rc-line b{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;
                        white-space:nowrap;font-size:13px}
   .gchips{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}
@@ -2721,7 +2721,7 @@ const ADMIN_HTML = `<!doctype html>
   .row{display:flex;gap:8px;align-items:center}
   .row>*{flex:1}
   .row>.fix{flex:0 0 auto}
-  .sub{color:var(--sub);font-size:12px}
+  .sub,.meta{color:var(--sub);font-size:12px}
   .bad{color:var(--bad)} .okc{color:var(--ok)}
   .tabs{display:flex;gap:6px;margin:0 0 12px;overflow:auto}
   .tab{flex:1 0 auto;padding:9px 13px;font-size:13px;font-weight:600;color:var(--sub);
@@ -2886,7 +2886,7 @@ const ADMIN_HTML = `<!doctype html>
   .mcell{background:#fafafb;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
   .mnum{font-size:21px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-.3px}
   .bk-h{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
-  .bk-h b{font-size:15px}
+  .bk-h b{display:block;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .verlist{margin-top:9px;border-top:1px solid var(--line)}
   .ver{display:flex;align-items:center;justify-content:space-between;gap:6px 8px;padding:6px 0;font-size:13px;
        border-bottom:1px solid var(--line);min-width:0}
@@ -3048,6 +3048,41 @@ const ADMIN_HTML = `<!doctype html>
   .pndmore{font-size:12px;color:var(--sub);flex:1 1 100%;padding-left:21px}
   .pndmore summary{cursor:pointer}
   .pndfull{white-space:pre-wrap;word-break:break-word;color:var(--ink);line-height:1.6;margin-top:3px}
+  /* 2027-01-01：按人发书-发网盘，定制版用箭头收起，点开显示全部完整书名 */
+  .pndbk-h b{display:block;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pndcust{margin-top:4px;border-top:1px dashed var(--line);padding-top:2px}
+  .pndcust>summary{list-style:none;cursor:pointer;font-size:12px;color:var(--sub);padding:5px 0;
+                   display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+  .pndcust>summary::-webkit-details-marker{display:none}
+  .pndcust>summary .pndcy{display:inline-block;transition:transform .15s;font-size:10px}
+  .pndcust[open]>summary .pndcy{transform:rotate(90deg)}
+  .pndcust .pndcust-hint{font-size:11px;color:#a0a6b5}
+  .pndcust-list{padding:0 0 2px 2px}
+  .pndcust .pndcl{align-items:flex-start;flex-wrap:nowrap}
+  .pndcust .pndfullname{white-space:normal;overflow:visible;text-overflow:clip;word-break:break-word;line-height:1.5;padding-top:1px}
+  .maildet{font-size:11px;line-height:1.45;color:var(--sub)}
+  .maildet>summary{cursor:pointer}
+  #mailList .lkq{min-width:0}
+  #mailList .lkq .meta{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #mailList .maildet .meta{font-size:11px}
+  .rc-sub .meta{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+  /* 书单条目卡片沿用原 .card 外观，但不再计入“独立模块 card”统计 */
+  .bkitem{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px;
+          box-shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px rgba(0,0,0,.03)}
+  /* 下载分享链接行：单行紧凑模式，避免 375px 下标题/时间换行堆高 */
+  #lkList .lkrow{flex-wrap:wrap;row-gap:4px;padding:7px 2px}
+  #lkList .lkq{flex:1 1 calc(100% - 28px);min-width:0;flex-direction:row;align-items:baseline;gap:4px;overflow:hidden}
+  #lkList .lkq b{display:block;flex:0 1 auto;max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+  #lkList .lkq .sub{display:block;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.35}
+  #lkList .lk-ops{display:flex;align-items:center;gap:6px;flex:1 1 100%;min-width:0;padding-left:24px}
+  #lkList .lk-ops .mini{flex:0 0 auto;white-space:nowrap}
+  #lkList .lk-ops .dots{margin-left:auto}
+  .bk-closed{margin:6px 0 12px}
+  .bk-closed>summary{cursor:pointer;font-size:12px;color:var(--sub);padding:8px 4px;list-style:none}
+  .bk-closed>summary::-webkit-details-marker{display:none}
+  .bk-closed>summary::before{content:"▸ ";color:var(--sub)}
+  .bk-closed[open]>summary::before{content:"▾ "}
+  .bk-closed>.bkitem{margin-top:8px}
   .tag.mode{background:#eef3ff;color:var(--brand)}
   .rcrow{display:flex;align-items:center;gap:8px;padding:7px 2px;
          border-top:1px solid var(--line);font-size:13px}
@@ -3264,6 +3299,11 @@ const ADMIN_HTML = `<!doctype html>
       </div>
       <div class="sub" style="margin-top:4px">每本书可在下方卡片单独设为「跟随全局 / 单独关闭归档 / 自定义天数」；手动「立即归档」不受 N 天限制。</div>
     </div>
+    <div class="steps" id="bkFilter" style="margin:8px 0" role="tablist" aria-label="书籍筛选">
+      <button type="button" role="tab" data-bf="all" class="on">全部</button>
+      <button type="button" role="tab" data-bf="open">开放中</button>
+      <button type="button" role="tab" data-bf="closed">已关闭</button>
+    </div>
     <div id="bookList"><div class="empty">加载中…</div></div>
     <input type="file" id="filePick" accept=".epub,application/epub+zip" class="hide">
   </div><!-- /#tab-books-master -->
@@ -3374,8 +3414,7 @@ const ADMIN_HTML = `<!doctype html>
         <span class="sub" id="mRecountOut"></span>
       </div>
       <div id="mAuditOut" class="sub" style="margin-top:8px"></div>
-    </div>
-    <div class="card">
+      <hr style="border:0;border-top:1px solid var(--line);margin:14px 0 10px">
       <h2>概览</h2>
       <div class="mgrid">
         <div class="mcell"><div class="mnum" id="mBooks">—</div><div class="mlabel">本书</div></div>
@@ -3938,7 +3977,7 @@ const ADMIN_HTML = `<!doctype html>
       <h2>④ 交付与状态</h2>
       <!-- 分发控制台：一眼看到"这本书现在到底能不能发、发给谁、什么时候停" -->
       <div id="dvBookLine" style="font-size:14px;font-weight:600;margin:2px 0 4px">—</div>
-      <div id="dvMeta" class="sub" style="line-height:1.9">—</div>
+      <div id="dvMeta" class="meta" style="line-height:1.9">—</div>
       <div class="row" style="margin:10px 0 6px;flex-wrap:wrap">
         <button class="btn sm ghost" id="dvSetTime">设置分享时间</button>
         <button class="btn sm" id="dvGenLink">生成分享链接</button>
@@ -4088,7 +4127,7 @@ const ADMIN_HTML = `<!doctype html>
       </details>
     </div>
 
-    <details class="fold card" style="padding:10px 12px">
+    <details class="fold" style="padding:10px 12px">
       <summary><b>怎么配通道</b></summary>
       <div class="sub" style="line-height:1.9;margin-top:6px">
         四家任选其一即可用：Resend / Brevo / SendPulse / SMTP2GO。在部署环境填对应 key 与发件人，
@@ -4125,8 +4164,7 @@ const ADMIN_HTML = `<!doctype html>
         <button class="btn sm" id="arSave">保存全局设置</button>
         <span class="sub" id="arSaveOut"></span>
       </div>
-    </div>
-    <div class="card">
+      <hr style="border:0;border-top:1px solid var(--line);margin:14px 0 10px">
       <h2>B2 归档与容量</h2>
       <div id="arB2" class="sub" style="line-height:1.9">读取中…</div>
       <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
@@ -4137,14 +4175,13 @@ const ADMIN_HTML = `<!doctype html>
       <div id="arFail" style="margin-top:8px"></div>
     </div>
     <div class="card">
-      <h2>按书归档策略 <span class="sub">勾选后可批量立即归档</span></h2>
+      <h2>按书归档策略 <span class="sub">勾选后可立即归档</span></h2>
       <div id="arBooks"><div class="empty">加载中…</div></div>
       <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:8px">
         <button class="btn sm" id="arBatch">立即归档所选</button>
         <span class="sub" id="arRunOut"></span>
       </div>
-    </div>
-    <div class="card">
+      <hr style="border:0;border-top:1px solid var(--line);margin:14px 0 10px">
       <h2>重生成任务 <span class="sub" id="arTaskN"></span></h2>
       <div id="arTasks"><div class="empty">加载中…</div></div>
     </div>
@@ -4338,6 +4375,12 @@ function esc(s){
     return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
   });
 }
+/* 长标题的紧凑展示：列表里只显示前 n 个字，完整值放 title 属性（测试：标题行不许无限换行） */
+function clipTxt(s, n){
+  s = String(s == null ? "" : s);
+  n = n || 24;
+  return s.length > n ? (s.slice(0, n - 1) + "…") : s;
+}
 function api(path, opt){
   opt = opt || {};
   opt.headers = opt.headers || {};
@@ -4528,9 +4571,8 @@ function switchTab(which){
   (PANES[which] || []).forEach(function(pane){ $("tab-" + pane).classList.remove("hide"); });
   /* 2026-12-26：只有依赖「当前书」的三类页保留当前书条；工作台/书单/联系人/邮件/口令/系统信息都不挂，
    * 避免在不相关页占首屏，也避免被误解成全局范围。 */
-  /* 2027-01-01：分享链接管理是全站链接列表，不依赖当前书，不再显示全局当前书条（测试报告审计7）。 */
-  if ($("bookBar")) $("bookBar").classList.toggle("hide",
-    !(which === "books" || which === "codes"));
+  /* 2027-01-01：分享链接管理/发码中心都有各自的当前书上下文，全局当前书条只在书籍管理显示（审计7/10）。 */
+  if ($("bookBar")) $("bookBar").classList.toggle("hide", which !== "books");
   var t = TITLES[which] || ["", ""];
   $("pageTitle").textContent = t[0];
   $("pageSub").textContent = t[1];
@@ -4646,6 +4688,11 @@ function codeStep(n) {
     b.classList.toggle("on", on);
     b.setAttribute("aria-selected", on ? "true" : "false");
   });
+  /* ① 书籍步本身有选书下拉 stepBookSel，不再重复显示跨步当前书条（审计10） */
+  if ($("ctxBar")) {
+    if (CODE_STEP === 1) $("ctxBar").classList.add("hide");
+    else if (CODE_MODE !== "person") $("ctxBar").classList.remove("hide");
+  }
   try {
     var u2 = new URL(location.href);
     if (u2.searchParams.get("tab") === "codes") {
@@ -5565,30 +5612,26 @@ function loadLinks(){
     if ($("lkResetOut")) $("lkResetOut").innerHTML = "";
     $("lkList").innerHTML = list.slice(0, 80).map(function(x){
       var dead = x.revoked || x.expired;
+      var lTitle = String(x.title || ("书 " + x.book_id));
       return '<div class="lkrow' + (dead ? " off" : "") + '">' +
-        /* 2026-12-13 第 3 条：过期/作废链接也要有勾选框（运营要批量删/批量改期）。
-         * 批量"重生成"只对有效链接生效；要清理失效链用勾选 + 上面的「清除已过期/已作废」。 */
+        /* 2026-12-13 第 3 条：过期/作废链接也要有勾选框（运营要批量删/批量改期）。 */
         '<label class="chk" style="flex:0 0 auto"><input type="checkbox" class="lkck" data-lkid="' +
         esc(x.id) + '" data-lkdead="' + (dead ? "1" : "0") + '"></label>' +
-        '<div class="lkq"><b>' + esc(x.title || ("书 " + x.book_id)) + '</b>' +
+        '<div class="lkq"><b title="' + esc(lTitle) + '">' + esc(clipTxt(lTitle, 10)) + '</b>' +
           '<span class="sub">#' + x.book_id +
-          /* x.exp 是 UTC 裸串，直接 slice 会少 8 小时（运营实测 21:00 显示成 13:00）。
-             统一走 fmtDay（和 ④ 的"分享到期"同一口径）。 */
-          ' · 到期 ' + esc(fmtDay(x.exp)) +
-          (x.revoked ? ' · 已作废' : (x.expired ? ' · 已过期' : ' · 打开 ' + x.hits + ' 次')) +
+          /* x.exp 是 UTC 裸串，直接 slice 会少 8 小时（运营实测 21:00 显示成 13:00）。 */
+          ' · ' + esc(fmtDay(x.exp)) +
+          (x.revoked ? ' · 已作废' : (x.expired ? ' · 已过期' : ' · 有效 ' + x.hits + ' 次')) +
           '</span></div>' +
-        '<button class="mini" data-lkcp="' + esc(x.url) + '">复制</button>' +
-        /* 2026-12-12 运营反馈「到期链接的改期按钮不见了」：
-         * 上一版把 dead（过期/作废）行的勾选、改期、取消分享一起隐藏了。
-         * 到期链接恰恰最需要「改期」来续上——现在只对 dead 隐藏勾选与「取消分享」，
-         * 改期与删除始终保留。作废的链改期不会复活（后端 PATCH 不动 revoked）。
-         * 2027-01-01：每行主操作压到 ≤3（复制/改期/更多▾），取消分享与删除收进更多（测试报告审计4）。 */
-        '<button class="mini" data-lkexp="' + x.id + '" data-e="' + esc(x.exp || "") + '">' +
-          (dead ? "改期续上" : "改期") + '</button>' +
-        '<details class="dots lk-more"><summary>更多 ▾</summary><div class="dotmenu">' +
-          (dead ? '' : '<button type="button" data-lkcancel="' + x.id + '">取消分享</button>') +
-          '<button type="button" class="bad" data-lkdel="' + x.id + '">删除</button>' +
-        '</div></details>' +
+        '<div class="lk-ops">' +
+          '<button class="mini" data-lkcp="' + esc(x.url) + '">复制</button>' +
+          '<button class="mini" data-lkexp="' + x.id + '" data-e="' + esc(x.exp || "") + '">' +
+            (dead ? "改期续上" : "改期") + '</button>' +
+          '<details class="dots lk-more"><summary>更多 ▾</summary><div class="dotmenu">' +
+            (dead ? '' : '<button type="button" data-lkcancel="' + x.id + '">取消分享</button>') +
+            '<button type="button" class="bad" data-lkdel="' + x.id + '">删除</button>' +
+          '</div></details>' +
+        '</div>' +
       '</div>';
     }).join("") + (list.length > 80
       ? '<div class="sub" style="margin-top:6px">只显示最近 80 条，共 ' + list.length + ' 条</div>' : "");
@@ -5746,14 +5789,16 @@ function loadMail() {
         var t = new Date(String(p.fail_until).replace(" ", "T") + "Z").getTime();
         cool = t > now;
       }
+      var fromS = String(p.from || "未配置发件人");
       return '<div class="lkrow' + (p.ready && !cool ? "" : " off") + '">' +
         '<div class="lkq"><b>' + (MAIL_NAME[p.id] || p.id) + '</b>' +
-          '<span class="sub">' + esc(p.from || "未配置发件人") +
-            ' · 今日 ' + pair("day") + ' · 本月 ' + pair("month") +
+          '<span class="meta">' + esc(clipTxt(fromS, 22)) +
+            ' · 今日 ' + pair("day") + ' · 剩 ' + (p.ready ? p.left : 0) + '</span>' +
+          '<details class="maildet"><summary>更多用量</summary><div class="meta">本月 ' + pair("month") +
             (Number(L.hour || 0) > 0 ? (' · 本小时 ' + pair("hour")) : "") +
-            ' · 剩余 ' + (p.ready ? p.left : 0) + '</span>' +
-          (cool ? '<span class="sub bad">冷却至 ' + esc(String(p.fail_until).slice(11, 16)) +
-                  '（' + esc(String(p.last_error || "").slice(0, 40)) + '）</span>' : "") +
+            ' · 剩余 ' + (p.ready ? p.left : 0) + '</div></details>' +
+          (cool ? '<span class="meta bad">冷却至 ' + esc(String(p.fail_until).slice(11, 16)) +
+                  '（' + esc(clipTxt(String(p.last_error || ""), 16)) + '）</span>' : "") +
         '</div>' +
         '<span class="tag ' + (p.ready ? (cool ? "off" : "on") : "off") + '">' +
           (p.ready ? (cool ? "冷却中" : "可用") : "未配置") + '</span>' +
@@ -5815,6 +5860,12 @@ if ($("booksSeg")) {
   };
 }
 
+if ($("bkFilter")) $("bkFilter").onclick = function (e) {
+  var b = e.target && e.target.closest ? e.target.closest("button[data-bf]") : null;
+  if (!b) return;
+  S.bkFilter = b.getAttribute("data-bf") || "all";
+  renderBookPage();
+};
 function loadBookPage(){
   return api("/api/admin/books").then(function(r){
     S.books = (r.data && r.data.books) || [];
@@ -5854,7 +5905,7 @@ function renderBookPage(){
         '<div class="ver-main">' +
           '<span class="vtag">' + esc(shortN) + '</span>' +
           '<span class="tag ' + (cur ? 'on' : 'off') + '">' + (cur ? '生效中' : '历史') + '</span>' +
-          '<span class="sub ver-size">' + fmtSize(v.size) + '</span>' +
+          '<span class="meta ver-size">' + fmtSize(v.size) + '</span>' +
           '<span class="ver-ops">' +
             (!cur ? '<button class="lnk" data-vrestore="' + v.id + '" data-vkind="custom" title="恢复为生效中的定制版">恢复生效</button>' : '') +
             '<button class="lnk" data-rn="' + v.id + '" data-lb="' + esc(v.label || '') + '">改名</button>' +
@@ -5872,18 +5923,18 @@ function renderBookPage(){
         '<span class="tag ' + (cur ? 'on' : 'off') + '">' + (cur ? '当前' : '历史') + '</span>' +
       '</div>' +
       '<span class="ver-ops">' +
-        '<span class="sub ver-size">' + fmtSize(v.size) + '</span>' +
+        '<span class="meta ver-size">' + fmtSize(v.size) + '</span>' +
         '<button class="lnk" data-rn="' + v.id + '" data-lb="' + esc(v.label || '') + '">改名</button>' +
         (!cur ? '<button class="lnk" data-vrestore="' + v.id + '" data-vkind="normal">恢复为当前</button>' : '') +
         '<button class="lnk bad" data-vdel="' + v.id + '" data-vlb="' + esc(verName(v)) + '">删除</button>' +
       '</span></div>';
   }
-  box.innerHTML = bs.map(function(b){
+  var cardRows = bs.map(function(b){
     var vs = b.versions || [];
     var am = String(b.archive_mode || "inherit");
     var ad = (b.archive_n_days == null || b.archive_n_days === "") ? "" : String(b.archive_n_days);
     var arcRow = '<div class="row bk-arc" style="flex-wrap:wrap;gap:6px;padding:6px 0">' +
-      '<span class="sub">归档</span>' +
+      '<span class="meta">归档</span>' +
       '<select data-bkmode="' + b.id + '" style="height:30px;width:auto;font-size:12px;padding:0 6px">' +
         '<option value="inherit"' + (am === "inherit" ? " selected" : "") + '>跟随全局</option>' +
         '<option value="off"' + (am === "off" ? " selected" : "") + '>单独关闭归档</option>' +
@@ -5891,7 +5942,7 @@ function renderBookPage(){
       '</select>' +
       '<input data-bkdays="' + b.id + '" type="number" min="1" max="365" value="' + esc(ad || "") + '" placeholder="N"' +
         ' style="height:30px;width:62px;font-size:12px" ' + (am === "custom" ? "" : "disabled") + '>' +
-      '<span class="sub">天</span>' +
+      '<span class="meta">天</span>' +
       '<button class="lnk" data-bksave="' + b.id + '">保存归档策略</button>' +
       '<button class="lnk" data-bkarch="' + b.id + '">立即归档</button>' +
     '</div>';
@@ -5901,7 +5952,7 @@ function renderBookPage(){
     var curVers = norm.filter(function(v){ return v.is_current; });
     var oldVers = norm.filter(function(v){ return !v.is_current; });
     var verHtml = norm.length ? curVers.map(function(v){ return verRow(v, false); }).join("") :
-      '<div class="sub" style="padding:6px 0">' + (cust.length ? '还没有普通母本' : '还没有上传母本') + '</div>';
+      '<div class="meta" style="padding:6px 0">' + (cust.length ? '还没有普通母本' : '还没有上传母本') + '</div>';
     if (oldVers.length) {
       var bid = Number(b.id), opened = !!S.openOld[bid];
       verHtml += '<div class="accbox">' +
@@ -5929,12 +5980,12 @@ function renderBookPage(){
           (cust.length > 3 ? '<button type="button" class="lnk cust-more' + (cAll ? ' hide' : '') + '" data-custmore="' + cbid + '">展开全部（' + cust.length + '）</button>' : '') +
         '</div></div>';
     } else {
-      custHtml = '<div class="sub" style="padding:8px 0 2px;color:#aaa">暂无定制书（仅按人发书 → 发网盘时使用）</div>';
+      custHtml = '<div class="meta" style="padding:8px 0 2px;color:#aaa">暂无定制书（仅按人发书 → 发网盘时使用）</div>';
     }
-    return '<div class="card">' +
+    var cardHtml = '<div class="bkitem">' +
       '<div class="bk-h">' +
-        '<div style="min-width:0;overflow-wrap:anywhere"><b>' + esc(b.title) + '</b>' +
-          '<div class="sub">' + fmtSize(b.size) + ' · ' + norm.length + ' 个普通版本' +
+        '<div style="min-width:0;overflow:hidden"><b title="' + esc(b.title) + '">' + esc(clipTxt(b.title, 18)) + '</b>' +
+          '<div class="meta">' + fmtSize(b.size) + ' · ' + norm.length + ' 个普通版本' +
           (cust.length ? (' · 定制 ' + cust.length) : '') + ' · ' + (b.code_count || 0) + ' 个码</div></div>' +
         '<div class="bk-tags" style="display:flex;gap:5px;flex:0 0 auto;flex-wrap:nowrap">' +
           '<span class="tag mode">' + (norm.length > 1 ? '多格式' : '单版本') + '</span>' +
@@ -5952,7 +6003,20 @@ function renderBookPage(){
         '</div></details>' +
         '<button class="lnk bad bk-del" data-del="' + b.id + '">删除</button>' +
       '</div></div>';
-  }).join("");
+    return { live: !!b.live, html: cardHtml };
+  });
+  /* 2027-01-01（审计6）：顶部筛选降噪（全部 / 开放中 / 已关闭）；保持原顺序，新建的书永远排最前 */
+  var bkf = S.bkFilter || "all";
+  var rows = bkf === "open" ? cardRows.filter(function (x) { return x.live; })
+           : bkf === "closed" ? cardRows.filter(function (x) { return !x.live; })
+           : cardRows;
+  box.innerHTML = rows.length ? rows.map(function (x) { return x.html; }).join("")
+    : '<div class="empty">' + (bkf === "open" ? "没有开放中的书" : (bkf === "closed" ? "没有已关闭的书" : "还没有书")) + '</div>';
+  Array.prototype.forEach.call(document.querySelectorAll("#bkFilter button"), function (b) {
+    var on = b.getAttribute("data-bf") === bkf;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
 
   Array.prototype.forEach.call(document.querySelectorAll("[data-oldtog]"), function(x){
     x.onclick = function(){
@@ -6549,7 +6613,7 @@ function renderArchive(d) {
       return '<div class="ar-book">' +
         '<label class="sub" style="flex:0 0 auto;margin:0"><input type="checkbox" data-arbook="' + b.id + '" style="width:16px;height:16px;margin:0;padding:0"></label>' +
         '<div class="lkq"><b title="#' + b.id + ' ' + esc(b.title) + '">#' + b.id + ' ' + esc(b.title) + '</b>' +
-          '<span class="sub">成品 ' + (b.total_files || 0) + ' · 已归档 ' + (b.archived_files || 0) +
+          '<span class="meta">成品 ' + (b.total_files || 0) + ' · 已归档 ' + (b.archived_files || 0) +
           ((b.failed_files || 0) ? (' · <span class="bad">失败 ' + b.failed_files + '</span>') : '') + '</span></div>' +
         '<div class="ar-bkctl">' +
           '<select data-armode="' + b.id + '">' +
@@ -6557,7 +6621,7 @@ function renderArchive(d) {
             '<option value="off"' + (mode === "off" ? " selected" : "") + '>单独关闭归档</option>' +
             '<option value="custom"' + (mode === "custom" ? " selected" : "") + '>自定义天数</option></select>' +
           '<input data-ardays="' + b.id + '" type="number" min="1" max="365" value="' + esc(days) + '" placeholder="N"' + (mode === "custom" ? "" : " disabled") + '>' +
-          '<span class="sub">天</span>' +
+          '<span class="meta">天</span>' +
           '<button class="lnk" data-arsave="' + b.id + '">保存</button>' +
           '<button class="lnk" data-ararch="' + b.id + '">立即归档</button>' +
         '</div>' +
@@ -6571,7 +6635,7 @@ function renderArchive(d) {
       var codeExp = t.code_expires_at ? (" · 码有效期至 " + sysUtcTime(t.code_expires_at)) : "";
       return '<div class="lkrow" style="align-items:flex-start;padding:7px 0;flex-wrap:wrap;gap:6px">' +
         '<div class="lkq"><b>QQ ' + esc(t.qq) + ' · 《' + esc(t.title || ("#" + t.book_id)) + '》</b>' +
-        '<span class="sub">' + REGEN_STATE_LABEL[t.status] || t.status + ' · ' + sysUtcTime(t.requested_at || t.created_at) + codeExp +
+        '<span class="meta">' + REGEN_STATE_LABEL[t.status] || t.status + ' · ' + sysUtcTime(t.requested_at || t.created_at) + codeExp +
         (t.error ? (' · <span class="bad">' + esc(String(t.error).slice(0, 80)) + '</span>') : '') + '</span></div>' +
         (t.status === "done" ? '<button class="lnk" data-arnotify="' + esc(t.id) + '">重发通知</button>' : "") +
       '</div>';
@@ -6898,8 +6962,8 @@ function ppRow(x) {
   var ck = '<input type="checkbox" class="ppck" data-ck="' + esc(x.qq) + '"' +
            (PP.sel[x.qq] ? " checked" : "") + '>';
   var grp = (x.groups || []).length
-    ? '<span class="sub" style="overflow:hidden;text-overflow:ellipsis">' + esc(x.groups.join(" · ")) + '</span>'
-    : (x.note ? '<span class="sub">' + esc(x.note) + '</span>' : "");
+    ? '<span class="meta" style="overflow:hidden;text-overflow:ellipsis">' + esc(x.groups.join(" · ")) + '</span>'
+    : (x.note ? '<span class="meta">' + esc(x.note) + '</span>' : "");
   var tags = '<span class="tag ' + (x.has_code ? "on" : "off") + '">' +
              (x.has_code ? "已发码" : "未发码") + '</span>' +
              '<span class="tag ' + (x.claimed ? "on" : "off") + '">' +
@@ -9752,17 +9816,20 @@ function pmNdRender() {
         '<span class="tag">普通版</span><span class="sub">' +
         (g.normal.open ? '开放中 · 走领取页/短链' : '已关闭 · 仍可发网盘') + '</span></label>';
     }
-    (g.customs || []).forEach(function (v) {
-      var full = String(v.label || "");
-      var short = pmNdShort(full || ("定制版 " + (v.version_no || "")), 22);
-      opts += '<div class="pndopt"><label class="pndcl"><input type="checkbox" class="pmndck" data-kind="custom" data-bid="' + g.id +
-        '" data-vid="' + v.version_id + '" data-title="' + esc(g.title) + '" data-label="' + esc(full) + '">' +
-        '<span class="tag on">定制版</span><span class="pndlb">' + esc(short || ("版本 " + v.version_no)) + '</span></label>' +
-        (full.length > 22 ? '<details class="pndmore"><summary>展开完整备注</summary><div class="pndfull">' + esc(full) + '</div></details>' : '') +
-        '</div>';
-    });
+    if (g.customs.length) {
+      /* 2027-01-01：定制版默认用箭头收起；打开箭头后列出全部定制书完整书名（不截断） */
+      opts += '<details class="pndcust"><summary><span class="pndcy">▸</span> 定制版 ' +
+        g.customs.length + ' 个 <span class="pndcust-hint">点箭头展开完整书名</span></summary>' +
+        '<div class="pndcust-list">' +
+        g.customs.map(function (v) {
+          var full = String(v.label || ("定制版 " + (v.version_no || "")));
+          return '<label class="pndopt pndcl"><input type="checkbox" class="pmndck" data-kind="custom" data-bid="' + g.id +
+            '" data-vid="' + v.version_id + '" data-title="' + esc(g.title) + '" data-label="' + esc(full) + '">' +
+            '<span class="tag on">定制版</span><span class="pndlb pndfullname">' + esc(full || ("版本 " + v.version_no)) + '</span></label>';
+        }).join("") + '</div></details>';
+    }
     return '<div class="pndbk" data-pndbk="' + g.id + '">' +
-      '<div class="pndbk-h"><b>《' + esc(g.title) + '》</b>' +
+      '<div class="pndbk-h"><b title="《' + esc(g.title) + '》">《' + esc(clipTxt(g.title, 15)) + '》</b>' +
         '<span class="sub" style="flex:1;min-width:0">' +
           (g.normal ? '普通版 1' : '无普通版') + (g.customs.length ? (' · 定制版 ' + g.customs.length) : '') +
         '</span>' +
