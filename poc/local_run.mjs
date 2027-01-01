@@ -2354,8 +2354,7 @@ async function getText(path) {
   rec("㊷ 联系人页四子标签与当前书隐藏",
     pg.text.includes('id="ctTabs"') && pg.text.includes('data-ct="batch"') &&
     pg.text.includes('data-ct="block"') && pg.text.includes('id="ctMembersView"') &&
-    src.includes('which === "books" || which === "codes"') &&
-    !src.includes('which === "codes" || which === "share"') &&
+    src.includes('$("bookBar").classList.toggle("hide", which !== "books")') &&
     src.includes('PATCH') && src.includes('data-ble'),
     undefined, "分组/批量加人/导出/黑名单；成员独立视图；黑名单改备注");
 
@@ -3460,6 +3459,16 @@ let bad = rows.filter((x) => !x.ok);
       dup.status === 200 && dup.data.ok && dup.data.plan_id === null &&
       Number(dup.data.skipped_busy) === 2 && mBatches2 === mBatchesBeforeDup,
       dup.ms, `skipped_busy=${dup.data.skipped_busy} batches=${mBatchesBeforeDup}->${mBatches2}`);
+
+    const srcU = readFileSync(new URL("./worker_poc.js", import.meta.url), "utf8");
+    rec("㊿ UI 专项：定制版箭头收起/已关闭书筛选/卡片合并/元数据不堆高",
+      srcU.includes('<details class="pndcust"><summary>') && srcU.includes("pndfullname") &&
+      srcU.includes("点箭头展开完整书名") && srcU.includes('id="bkFilter"') &&
+      srcU.includes("S.bkFilter") && srcU.includes('class="bkitem"') && srcU.includes('class="chips steps"') &&
+      srcU.includes('$("bookBar").classList.toggle("hide", which !== "books")') &&
+      srcU.includes('$("ctxBar").classList.add("hide")') &&
+      srcU.includes("clipTxt(") && srcU.includes(".sub,.meta{color:var(--sub);font-size:12px}"),
+      undefined, "pndcust/bkFilter/bkitem/meta");
 
     const srcM = readFileSync(new URL("./worker_poc.js", import.meta.url), "utf8");
     rec("㊿ 打标页静态：版本多选 + 定制只读走网盘 + 补打容错",
