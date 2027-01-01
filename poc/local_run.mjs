@@ -2354,7 +2354,8 @@ async function getText(path) {
   rec("㊷ 联系人页四子标签与当前书隐藏",
     pg.text.includes('id="ctTabs"') && pg.text.includes('data-ct="batch"') &&
     pg.text.includes('data-ct="block"') && pg.text.includes('id="ctMembersView"') &&
-    src.includes('which === "books" || which === "codes" || which === "share"') &&
+    src.includes('which === "books" || which === "codes"') &&
+    !src.includes('which === "codes" || which === "share"') &&
     src.includes('PATCH') && src.includes('data-ble'),
     undefined, "分组/批量加人/导出/黑名单；成员独立视图；黑名单改备注");
 
@@ -3306,6 +3307,16 @@ let bad = rows.filter((x) => !x.ok);
       faState === "r2_deleted" && b2ok,
       conf.ms, `state=${faState} b2=${b2ok} usage=${conf.data.b2_usage}`);
 
+    /* 67.7：重复 confirm 必须幂等，B2 账本不能翻倍 */
+    const confAgain = await call("POST", "/internal/archive/confirm",
+      { file_id: fileId, b2_key: b2key, bytes: 4096, sha256: "sha-test", etag: "etag-test" },
+      { "X-Watchdog-Token": "wd-local" });
+    rec("㊿ 阶段1 归档确认幂等（重复 confirm 不重复累加 B2 账本）",
+      confAgain.status === 200 && confAgain.data.ok && confAgain.data.idempotent === true &&
+      Number(confAgain.data.b2_usage) === Number(conf.data.b2_usage) &&
+      confAgain.data.rolling == null,
+      confAgain.ms, `usage=${conf.data.b2_usage}->${confAgain.data.b2_usage} idem=${confAgain.data.idempotent}`);
+
     const cl = await reader("GET", `/api/claim?qq=${TQQ}&code=TEST601&book_id=${BID}`);
     const dlUrl = (cl.data.versions || [])[0] && cl.data.versions[0].url || "";
     const dlPath = dlUrl.replace("https://poc.local", "");
@@ -3402,6 +3413,62 @@ let bad = rows.filter((x) => !x.ok);
       src3.includes("async function b2Head") && src3.includes("retry_failed") &&
       src3.includes("重试失败归档") && src3.includes("正在后台处理"),
       undefined, "B2 签名/回源/重生成邮件/归档页");
+  }
+
+  /* 2027-01-01：打标版本多选（version_ids）+ 默认排除定制版 + 队列去重 */
+  {
+    const MB = 9701, TQ = "123459701";
+    for (const q of [
+      `DELETE FROM wm_batches WHERE book_id=${MB}`,
+      `DELETE FROM files WHERE book_id=${MB}`,
+      `DELETE FROM book_versions WHERE book_id=${MB}`,
+      `DELETE FROM books WHERE id=${MB}`,
+    ]) await bootSql(q);
+    bucket.set("books/9701/1.epub", { bytes: mother });
+    await bootSql(`INSERT INTO books(id,admin_id,title,r2_key,size,share_status) VALUES(${MB},1,'[打标多选测试]','books/9701/1.epub',153000,'open')`);
+    await bootSql(`INSERT INTO book_versions(id,book_id,version_no,label,r2_key,filename,size,is_current,kind) VALUES(9701,${MB},1,'普通A','books/9701/a.epub','a.epub',100,1,'revision')`);
+    await bootSql(`INSERT INTO book_versions(id,book_id,version_no,label,r2_key,filename,size,is_current,kind) VALUES(9702,${MB},2,'普通B','books/9701/b.epub','b.epub',100,1,'variant')`);
+    await bootSql(`INSERT INTO book_versions(id,book_id,version_no,label,r2_key,filename,size,is_current,kind) VALUES(9703,${MB},3,'定制C','books/9701/c.epub','c.epub',100,1,'custom')`);
+
+    const multi = await call("POST", "/api/wm/jobs", { book_id: MB, qqs: [TQ], version_ids: [9701, 9702] });
+    const mv = (multi.data.versions || []).map((x) => Number(x.version_id)).sort();
+    const mBatches = Number(await sqlVal("SELECT COUNT(*) FROM wm_batches WHERE book_id=?", [MB]));
+    rec("㊿ 打标版本多选：version_ids 只打所选普通版（默认场景 2 版×1 人）",
+      multi.status === 200 && multi.data.ok && multi.data.version_count === 2 &&
+      mv.length === 2 && mv[0] === 9701 && mv[1] === 9702 && multi.data.per_person === 2 && mBatches === 2,
+      multi.ms, `versions=${mv.join(",")} batches=${mBatches} per=${multi.data.per_person}`);
+
+    const cust = await call("POST", "/api/wm/jobs", { book_id: MB, qqs: [TQ], version_ids: [9703] });
+    const empty = await call("POST", "/api/wm/jobs", { book_id: MB, qqs: [TQ], version_ids: [] });
+    rec("㊿ 打标版本多选：定制版拒绝打标（走网盘）+ 空选择报错",
+      cust.status === 400 && cust.data.code === "CUSTOM_VERSION" && empty.status === 400,
+      cust.ms, `custom=${cust.status}/${cust.data.code} empty=${empty.status}`);
+
+    /* 默认（不传版本）：只打当前普通版，不包含定制版 */
+    const def = await call("POST", "/api/wm/jobs", { book_id: MB, qqs: ["123459702"] });
+    const dv = (def.data.versions || []).map((x) => Number(x.version_id)).sort();
+    rec("㊿ 打标默认版本：不传 version_ids 时自动排除定制版",
+      def.status === 200 && def.data.ok && def.data.version_count === 2 &&
+      dv.length === 2 && dv[0] === 9701 && dv[1] === 9702 && dv.indexOf(9703) < 0,
+      def.ms, `versions=${dv.join(",")}`);
+
+    /* 队列中同一「人×版本」再次提交（补打重试/连点）：不重复建批次 */
+    const mBatchesBeforeDup = Number(await sqlVal("SELECT COUNT(*) FROM wm_batches WHERE book_id=?", [MB]));
+    const dup = await call("POST", "/api/wm/jobs", { book_id: MB, qqs: [TQ], version_ids: [9701, 9702] });
+    const mBatches2 = Number(await sqlVal("SELECT COUNT(*) FROM wm_batches WHERE book_id=?", [MB]));
+    rec("㊿ 打标队列去重：已在队列的同人同版不重复建批次",
+      dup.status === 200 && dup.data.ok && dup.data.plan_id === null &&
+      Number(dup.data.skipped_busy) === 2 && mBatches2 === mBatchesBeforeDup,
+      dup.ms, `skipped_busy=${dup.data.skipped_busy} batches=${mBatchesBeforeDup}->${mBatches2}`);
+
+    const srcM = readFileSync(new URL("./worker_poc.js", import.meta.url), "utf8");
+    rec("㊿ 打标页静态：版本多选 + 定制只读走网盘 + 补打容错",
+      srcM.includes('id="batchVer" class="verpick"') && !srcM.includes('<select id="batchVer">') &&
+      srcM.includes("version_ids: vids") && srcM.includes("定制版只走网盘") &&
+      srcM.includes("提交结果未确认") && srcM.includes("batchVerSel") &&
+      srcM.includes(".cat-add .dotmenu{left:0;right:auto") && srcM.includes(".ce-cover-row") &&
+      srcM.includes(".ar-set{display:grid") && srcM.includes("idempotent: true"),
+      undefined, "verpick/version_ids/补打容错/封面行/归档表单/幂等");
   }
 
   /* 2026-12-11 D6 端到端：登出后旧 cookie 立即失效（必须放最后，ver+1 会影响后续登录） */
