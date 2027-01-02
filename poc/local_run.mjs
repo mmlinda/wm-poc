@@ -1553,16 +1553,21 @@ async function getText(path) {
 {
   const t = await getText("/admin");
   const need = ['data-tab="dash"','data-tab="codes"','data-tab="share"',
-                'data-tab="books"','data-tab="contacts"','data-tab="mail"',
-                'data-tab="password"','data-tab="system"',
+                'data-tab="books"','data-tab="catalog"','data-tab="contacts"','data-tab="system"',
                 'class="topnav"','id="bookBar"','id="bbName"','id="sysQuota"'];
   const miss = need.filter(function (x) { return !t.text.includes(x); });
   const noBottom = !t.text.includes('id="bnav"');
   const merged = !t.text.includes('data-tab="files"') && !t.text.includes('data-tab="trace"') &&
+    !t.text.includes('data-tab="archive"') && !t.text.includes('data-tab="mail"') &&
+    !t.text.includes('data-tab="password"') &&
     t.text.includes('id="booksSeg"') && t.text.includes('data-bt="master"') &&
-    t.text.includes('data-bt="files"') && t.text.includes('data-bt="trace"');
-  rec("㉙ 导航 8 项 + 书籍管理三分页", t.status === 200 && !miss.length && noBottom && merged,
-    undefined, miss.length ? ("缺：" + miss.join(",")) : (merged ? "8 项·母本/成品/溯源合并" : "分页缺失"));
+    t.text.includes('data-bt="files"') && t.text.includes('data-bt="archive"') &&
+    t.text.includes('data-bt="trace"') &&
+    t.text.includes('id="sysSeg"') && t.text.includes('data-st="login"') &&
+    t.text.includes('data-st="mail"') && t.text.includes('data-st="storage"') &&
+    t.text.includes('data-st="health"') && t.text.includes('data-st="logs"');
+  rec("㉙ 导航 7 项 + 书籍四分页 + 系统五子页", t.status === 200 && !miss.length && noBottom && merged,
+    undefined, miss.length ? ("缺：" + miss.join(",")) : (merged ? "7 项·书4/系统5" : "分页缺失"));
 
   const panes = ["dash","book","people","gen","list","share","files","mail","books","contacts","trace","pw","system"];
   const noPane = panes.filter(function (p) { return !t.text.includes('id="tab-' + p + '"'); });
@@ -2221,10 +2226,11 @@ async function getText(path) {
   const noPl = !pg.text.includes("按人专属链接") && !pg.text.includes("plList");
   rec("㊶ 分享页去掉按人专属链接", noPl, undefined, noPl ? "已移除" : "仍在");
 
-  const hasMail = pg.text.includes('data-tab="mail"') && pg.text.includes('id="tab-mail"') &&
-    pg.text.includes('id="mailTestTo"') && pg.text.includes('id="mPerDay"');
-  rec("㊶ 邮件管理：通道 + 策略 + 测试邮箱同页", hasMail, undefined,
-    hasMail ? "mail pane 完整" : "缺元素");
+  const hasMail = pg.text.includes('data-st="mail"') && pg.text.includes('id="tab-mail"') &&
+    pg.text.includes('id="mailTestTo"') && pg.text.includes('id="mPerDay"') &&
+    pg.text.includes('id="tab-pw"') && pg.text.includes('data-st="login"');
+  rec("㊶ 系统管理-邮件管理/登录管理子页完整", hasMail, undefined,
+    hasMail ? "mail/pw pane 完整" : "缺元素");
 
   const hasFiles = pg.text.includes('id="tab-files"') && pg.text.includes('id="fpAutoHours"') &&
     pg.text.includes('id="fpCleanBook"') && pg.text.includes("成品管理");
@@ -2935,10 +2941,15 @@ async function getText(path) {
   const sysCard = src.indexOf('id="sysInfo"') < src.indexOf('id="depsList"');
   const dashBlock = src.slice(src.indexOf('id="tab-dash"'), src.indexOf('id="tab-books-master"') > 0
     ? src.indexOf('id="tab-books-master"') : src.length);
-  rec("㊽ 依赖体检已挪到系统信息",
-    src.includes('system: function(){ loadQuota(); loadSysInfo(); loadStorage(); loadDeps(false); loadBackup(); loadAudit(); }') &&
-    src.includes('id="depsList"') && src.includes('id="sysInfo"'),
-    undefined, "system pane（含备份与审计入口）");
+  rec("㊽ 依赖体检在系统管理-运行体检，备份/审计在日志备份",
+    src.includes('var SYS_TABS = { login: "tab-pw", mail: "tab-mail", storage: "tab-sys-storage", health: "tab-sys-health", logs: "tab-sys-logs" }') &&
+    src.includes('else if (k === "health") { loadSysInfo(); loadDeps(false); }') &&
+    src.includes('else if (k === "logs") { loadBackup(); loadAudit(); }') &&
+    src.includes('id="tab-sys-health"') && src.includes('id="tab-sys-logs"') &&
+    src.includes('id="depsList"') && src.includes('id="sysInfo"') &&
+    src.includes('id="tab-archive"') && src.includes('data-bt="archive"') &&
+    !src.includes('id="bookArchiveTop"') && !src.includes('data-bksave=') && !src.includes('data-bkarch='),
+    undefined, "系统五子页 + 归档移入书籍管理 + 母本页无归档设置");
 
   // 收尾
   await bootSql("DELETE FROM group_members WHERE group_id IN (?,?)",
@@ -3478,6 +3489,142 @@ let bad = rows.filter((x) => !x.ok);
       srcM.includes(".cat-add .dotmenu{left:0;right:auto") && srcM.includes(".ce-cover-row") &&
       srcM.includes(".ar-set{display:grid") && srcM.includes("idempotent: true"),
       undefined, "verpick/version_ids/补打容错/封面行/归档表单/幂等");
+  }
+
+  /* 2027-01-02：同 QQ + 同书多定制版合并一条网盘链接（后端复用/追加）+ UI 回退过修检查 */
+  {
+    const CBK = 9801, CQQ = "123459801";
+    for (const q of [
+      `DELETE FROM netdisk_shares WHERE book_id=${CBK}`,
+      `DELETE FROM wm_mapping WHERE book_id=${CBK}`,
+      `DELETE FROM book_versions WHERE book_id=${CBK}`,
+      `DELETE FROM books WHERE id=${CBK}`,
+    ]) await bootSql(q);
+    bucket.set("books/9801/a.epub", { bytes: mother });
+    bucket.set("books/9801/c1.epub", { bytes: mother });
+    bucket.set("books/9801/c2.epub", { bytes: mother });
+    bucket.set("books/9801/c3.epub", { bytes: mother });
+    await bootSql(`INSERT INTO books(id,admin_id,title,r2_key,size,share_status) VALUES(${CBK},1,'[定制合并测试]','books/9801/a.epub',153000,'open')`);
+    await bootSql(`INSERT INTO book_versions(id,book_id,version_no,label,r2_key,filename,size,is_current,kind) VALUES(98011,${CBK},1,'普通A','books/9801/a.epub','a.epub',100,1,'revision')`);
+    await bootSql(`INSERT INTO book_versions(id,book_id,version_no,label,r2_key,filename,size,is_current,kind) VALUES(98012,${CBK},2,'定制Kindle版','books/9801/c1.epub','Kindle10寸.epub',110,1,'custom')`);
+    await bootSql(`INSERT INTO book_versions(id,book_id,version_no,label,r2_key,filename,size,is_current,kind) VALUES(98013,${CBK},3,'定制手机版','books/9801/c2.epub','手机版.epub',120,1,'custom')`);
+    await bootSql(`INSERT INTO book_versions(id,book_id,version_no,label,r2_key,filename,size,is_current,kind) VALUES(98014,${CBK},4,'定制典藏版','books/9801/c3.epub','典藏版.epub',130,1,'custom')`);
+
+    lastDispatch = null;
+    const cc1 = await call("POST", "/api/admin/netdisk/custom", { book_id: CBK, qq: CQQ, version_ids: [98012, 98013] });
+    const n1 = Number(await sqlVal("SELECT COUNT(*) FROM netdisk_shares WHERE book_id=? AND qq=?", [CBK, CQQ]));
+    const sid1 = String(cc1.data.id || "");
+    const req1 = await sqlVal("SELECT req_versions FROM netdisk_shares WHERE id=?", [sid1]);
+    rec("㊿ 定制版多选：同 QQ+同书 2 个定制版只建 1 条分享（1 个目录）",
+      cc1.status === 200 && cc1.data.ok && cc1.data.status === "pending" && n1 === 1 &&
+      String(lastDispatch?.url || "").includes("custom_wm.yml") &&
+      JSON.parse(String(req1 || "[]")).length === 2,
+      cc1.ms, `rows=${n1} req=${String(req1).slice(0, 40)}`);
+
+    lastDispatch = null;
+    const cc1b = await call("POST", "/api/admin/netdisk/custom", { book_id: CBK, qq: CQQ, version_ids: [98012, 98013] });
+    const n1b = Number(await sqlVal("SELECT COUNT(*) FROM netdisk_shares WHERE book_id=? AND qq=?", [CBK, CQQ]));
+    rec("㊿ 定制版复用：同一批版本重复提交不新建记录、不重复 dispatch",
+      cc1b.status === 200 && cc1b.data.ok && String(cc1b.data.id) === sid1 && n1b === 1 && lastDispatch === null,
+      cc1b.ms, `id=${String(cc1b.data.id).slice(0, 8)} rows=${n1b}`);
+
+    const tok1 = await makeToken(env, "netdisk", sid1, 1800);
+    const job1 = await call("GET", `/api/netdisk/job?id=${encodeURIComponent(sid1)}&t=${encodeURIComponent(tok1)}&mode=custom`);
+    const ms1 = (job1.data.mothers || []).map((x) => Number(x.version_id)).sort();
+    rec("㊿ 定制版任务：一次任务返回所选全部定制母本（多版本）",
+      job1.status === 200 && job1.data.ok && job1.data.kind === "custom" &&
+      ms1.length === 2 && ms1[0] === 98012 && ms1[1] === 98013 &&
+      (job1.data.mothers || []).every((x) => String(x.mother_url || "").includes("/dl?k=")),
+      job1.ms, `mothers=${ms1.join(",")}`);
+
+    const cb1 = await call("POST", `/api/netdisk/cb?id=${encodeURIComponent(sid1)}&t=${encodeURIComponent(tok1)}`,
+      { mode: "upload", ok: true, share_url: "https://www.lanzoue.com/merged1", share_pwd: "abcd",
+        folder_id: "9001", expire_days: 1,
+        versions: [
+          { version_id: 98012, filename: "Kindle10寸.epub", remote_id: "f1", label: "定制Kindle版" },
+          { version_id: 98013, filename: "手机版.epub", remote_id: "f2", label: "定制手机版" } ],
+        records: [{ watermark_id: "WM-AAAAAAAAAA-BBBBBB", qq: CQQ, keys: { chaos_seed: 1 } }] });
+    const row1 = (await call("GET", "/api/admin/netdisk/shares?book_id=" + CBK)).data.shares || [];
+    const r1 = row1.filter((x) => String(x.id) === sid1)[0] || {};
+    rec("㊿ 定制版回调：一条分享记录含 2 个版本（versions 2 条）",
+      cb1.status === 200 && cb1.data.ok && r1.status === "ready" &&
+      r1.share_url === "https://www.lanzoue.com/merged1" && (r1.versions || []).length === 2 &&
+      row1.length === 1,
+      cb1.ms, `status=${r1.status} versions=${(r1.versions || []).length}`);
+
+    lastDispatch = null;
+    const cc2 = await call("POST", "/api/admin/netdisk/custom", { book_id: CBK, qq: CQQ, version_ids: [98012, 98013] });
+    const row2 = (await call("GET", "/api/admin/netdisk/shares?book_id=" + CBK)).data.shares || [];
+    rec("㊿ 定制版复用：已有有效分享且版本齐全时直接复用（reused，无新 dispatch）",
+      cc2.status === 200 && cc2.data.ok && cc2.data.reused === true &&
+      String(cc2.data.id) === sid1 && cc2.data.share_url === "https://www.lanzoue.com/merged1" &&
+      lastDispatch === null && row2.length === 1,
+      cc2.ms, `reused=${cc2.data.reused} rows=${row2.length}`);
+
+    lastDispatch = null;
+    const cc3 = await call("POST", "/api/admin/netdisk/custom", { book_id: CBK, qq: CQQ, version_ids: [98012, 98013, 98014] });
+    const n3 = Number(await sqlVal("SELECT COUNT(*) FROM netdisk_shares WHERE book_id=? AND qq=?", [CBK, CQQ]));
+    rec("㊿ 定制版追加：新增一个定制版沿用同一条分享/同一目录（不新建记录）",
+      cc3.status === 200 && cc3.data.ok && cc3.data.appended === true &&
+      String(cc3.data.id) === sid1 && n3 === 1 &&
+      String(lastDispatch?.url || "").includes("custom_wm.yml"),
+      cc3.ms, `rows=${n3} appended=${cc3.data.appended}`);
+
+    const tok2 = await makeToken(env, "netdisk", sid1, 1800);
+    const job2 = await call("GET", `/api/netdisk/job?id=${encodeURIComponent(sid1)}&t=${encodeURIComponent(tok2)}&mode=custom`);
+    const ms2 = (job2.data.mothers || []).map((x) => Number(x.version_id));
+    rec("㊿ 定制版追加任务：只处理缺的那个版本",
+      job2.status === 200 && ms2.length === 1 && ms2[0] === 98014, job2.ms, `mothers=${ms2.join(",")}`);
+
+    const cb2 = await call("POST", `/api/netdisk/cb?id=${encodeURIComponent(sid1)}&t=${encodeURIComponent(tok2)}`,
+      { mode: "upload", ok: true, share_url: "https://www.lanzoue.com/merged1", share_pwd: "abcd",
+        folder_id: "9001", expire_days: 1,
+        versions: [{ version_id: 98014, filename: "典藏版.epub", remote_id: "f3", label: "定制典藏版" }],
+        records: [] });
+    const rowM = ((await call("GET", "/api/admin/netdisk/shares?book_id=" + CBK)).data.shares || [])[0] || {};
+    const mVers = (rowM.versions || []).map((x) => Number(x.version_id)).sort();
+    rec("㊿ 定制版回调合并：追加后同一条分享含 3 个版本",
+      cb2.status === 200 && cb2.data.ok && rowM.status === "ready" &&
+      mVers.length === 3 && mVers[0] === 98012 && mVers[1] === 98013 && mVers[2] === 98014,
+      cb2.ms, `versions=${mVers.join(",")}`);
+
+    /* 旧数据：同一 QQ+同书多条定制分享 → 删除任意一条应清掉整组（共用目录） */
+    const nowSql = "2027-01-02 00:00:00";
+    const expSql = "2099-01-01 00:00:00";
+    await bootSql(`INSERT INTO netdisk_shares(id,admin_id,book_id,qq,version_id,filename,size,provider,share_url,share_pwd,remote_id,expires_at,status,kind,created_at,updated_at) VALUES('legacy_c_1',1,${CBK},${CQQ},98012,'a.epub',100,'lanzou','https://www.lanzoue.com/legacy','abcd','7001','${expSql}','ready','custom','${nowSql}','${nowSql}')`);
+    await bootSql(`INSERT INTO netdisk_shares(id,admin_id,book_id,qq,version_id,filename,size,provider,share_url,share_pwd,remote_id,expires_at,status,kind,created_at,updated_at) VALUES('legacy_c_2',1,${CBK},${CQQ},98013,'b.epub',100,'lanzou','https://www.lanzoue.com/legacy','abcd','7001','${expSql}','ready','custom','${nowSql}','${nowSql}')`);
+    const delC = await call("DELETE", "/api/admin/netdisk/shares/legacy_c_1");
+    const leftLegacy = Number(await sqlVal("SELECT COUNT(*) FROM netdisk_shares WHERE book_id=? AND qq=? AND status='deleting'", [CBK, CQQ]));
+    rec("㊿ 定制版删除：清同一目录时连旧同组行一并移除（只留一条待删记录）",
+      delC.status === 200 && delC.data.ok && leftLegacy === 1 && String(lastDispatch?.url || "").includes("netdisk.yml"),
+      delC.ms, `deleting=${leftLegacy}`);
+
+    /* 旧数据多行同书同 QQ 定制版：首次再提交时自动合并成一条主记录（不重复上传/不重复建链接） */
+    const Q2 = "123459802";
+    await bootSql(`INSERT INTO netdisk_shares(id,admin_id,book_id,qq,version_id,filename,size,provider,share_url,share_pwd,remote_id,expires_at,status,kind,created_at,updated_at) VALUES('legacy_m_1',1,${CBK},${Q2},98012,'Kindle10寸.epub',100,'lanzou','https://www.lanzoue.com/legacy2','abcd','7002','${expSql}','ready','custom','${nowSql}','${nowSql}')`);
+    await bootSql(`INSERT INTO netdisk_shares(id,admin_id,book_id,qq,version_id,filename,size,provider,share_url,share_pwd,remote_id,expires_at,status,kind,created_at,updated_at) VALUES('legacy_m_2',1,${CBK},${Q2},98013,'手机版.epub',100,'lanzou','https://www.lanzoue.com/legacy2','abcd','7002','${expSql}','ready','custom','${nowSql}','${nowSql}')`);
+    lastDispatch = null;
+    const cm = await call("POST", "/api/admin/netdisk/custom", { book_id: CBK, qq: Q2, version_ids: [98012, 98013] });
+    const mRows = Number(await sqlVal("SELECT COUNT(*) FROM netdisk_shares WHERE book_id=? AND qq=?", [CBK, Q2]));
+    const mVer = String(await sqlVal("SELECT versions FROM netdisk_shares WHERE book_id=? AND qq=?", [CBK, Q2]) || "[]");
+    let mCnt = 0; try { mCnt = JSON.parse(mVer).length; } catch (_) { mCnt = 0; }
+    rec("㊿ 定制版旧数据合并：同 QQ+同书多条旧定制行自动并成 1 条并识别已有版本",
+      cm.status === 200 && cm.data.ok && cm.data.reused === true && mRows === 1 &&
+      mCnt === 2 && lastDispatch === null,
+      cm.ms, `rows=${mRows} versions=${mCnt} reused=${cm.data.reused}`);
+
+    /* 前端静态：同 QQ+同书多定制版合并成一条链接 + 折叠/截断回退 */
+    const srcN = readFileSync(new URL("./worker_poc.js", import.meta.url), "utf8");
+    rec("㊿ 前端：网盘列表合并定制行 / 邮件3行直显 / 无假折叠重复全文",
+      srcN.includes("function mergeCustom(rows)") && srcN.includes("version_ids: vids") &&
+      !srcN.includes("展开完整备注") && !srcN.includes("<summary>更多用量") &&
+      !srcN.includes("details class=\"pndmore\"") && !srcN.includes("details class=\"maildet\"") &&
+      !srcN.includes("details class=\"vmore\"") && !srcN.includes("clipTxt(lTitle") &&
+      srcN.includes("fromS) + '</span>'") &&
+      srcN.includes("剩余 ' + (p.ready ? p.left : 0)") &&
+      srcN.includes("if (t.version_ids.indexOf(x.version_id) < 0)") &&
+      srcN.includes("var custTask = {};"),
+      undefined, "mergeCustom / version_ids / mail 3-line / no fake folds");
   }
 
   /* 2026-12-11 D6 端到端：登出后旧 cookie 立即失效（必须放最后，ver+1 会影响后续登录） */
