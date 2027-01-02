@@ -2581,6 +2581,9 @@ async function ensureNetdisk(env) {
   try { await sql(env, "ALTER TABLE netdisk_shares ADD COLUMN versions TEXT"); } catch (_) { /* 已存在 */ }
   /* 2026-12-26：kind=normal 普通 A/B（成品来自 R2）；kind=custom 定制 C（Actions 内打标后直传蓝奏，不写 R2） */
   try { await sql(env, "ALTER TABLE netdisk_shares ADD COLUMN kind TEXT DEFAULT 'normal'"); } catch (_) { /* 已存在 */ }
+  /* 2027-01-02：同一 QQ+同书多个定制版合并成一条分享（一个蓝奏目录，含多版本）。
+   * req_versions 记录本次要处理的版本 id 列表（pending 期间），versions 记录已上传的版本。 */
+  try { await sql(env, "ALTER TABLE netdisk_shares ADD COLUMN req_versions TEXT"); } catch (_) { /* 已存在 */ }
   _netdiskReady = true;
 }
 
@@ -2685,18 +2688,18 @@ const ADMIN_HTML = `<!doctype html>
   .dep:first-child{border-top:0}
   .dep .dot{margin-top:6px}
   .dep-main{flex:1;min-width:0}
-  .dep-main .sub{line-height:1.6;word-break:break-word}
+  .dep-main .sub,.dep-main .meta{line-height:1.6;word-break:break-word}
   .trh{display:flex;align-items:center;gap:8px;padding:10px 0;border-top:1px solid var(--line);
        flex-wrap:nowrap}
   .trh .mini{flex:none}
   .trh:first-child{border-top:0}
   .trh-main{flex:1;min-width:0}
   .trh-main .rc-line{display:flex;align-items:center;gap:6px;min-width:0}
-  .trh .rc-sub{display:flex;gap:6px;min-width:0;overflow:hidden;white-space:nowrap}
-  .trh .rc-sub>*{flex:none}
-  .trh .rc-sub .sub:last-child,.trh .rc-sub .meta:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis}
-  .trh-main .rc-line b{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;
-                       white-space:nowrap;font-size:13px}
+  .trh .rc-sub{display:flex;gap:6px;min-width:0;flex-wrap:wrap;white-space:normal}
+  .trh .rc-sub>*{flex:none;max-width:100%}
+  .trh .rc-sub .sub:last-child,.trh .rc-sub .meta:last-child{min-width:0;white-space:normal;overflow-wrap:anywhere}
+  .trh-main .rc-line{flex-wrap:wrap}
+  .trh-main .rc-line b{flex:0 1 auto;min-width:0;white-space:normal;overflow-wrap:anywhere;font-size:13px;line-height:1.45}
   .gchips{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}
   /* 全局 input{width:100%} / label{display:block} 会把胶囊撑成整行，
      这里必须显式压回来（否则每个分组占一行、勾选框飘在右上方） */
@@ -2765,6 +2768,8 @@ const ADMIN_HTML = `<!doctype html>
   .seg button{flex:1;border:0;background:none;padding:8px 6px;font-size:13px;font-weight:600;
               color:var(--sub);border-radius:8px;cursor:pointer;min-height:38px}
   .seg button.on{background:#fff;color:var(--brand);box-shadow:0 1px 2px rgba(0,0,0,.07)}
+  #sysSeg button{font-size:12px;padding:8px 2px;min-height:38px;line-height:1.25;white-space:nowrap}
+  @media(max-width:420px){ #sysSeg button{font-size:11px;padding:8px 1px} }
   /* 三步 stepper：一次只显一步，当前步实心 */
   .steps{display:flex;gap:5px;margin:0 0 12px;background:#eef1f6;border:1px solid var(--line);
          border-radius:12px;padding:4px}
@@ -2886,12 +2891,12 @@ const ADMIN_HTML = `<!doctype html>
   .mcell{background:#fafafb;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
   .mnum{font-size:21px;font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-.3px}
   .bk-h{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
-  .bk-h b{display:block;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bk-h b{display:block;font-size:15px;line-height:1.45;overflow-wrap:anywhere}
   .verlist{margin-top:9px;border-top:1px solid var(--line)}
   .ver{display:flex;align-items:center;justify-content:space-between;gap:6px 8px;padding:6px 0;font-size:13px;
        border-bottom:1px solid var(--line);min-width:0}
   .ver-main{display:flex;align-items:center;gap:5px;min-width:0;flex:1 1 auto}
-  .ver-nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .ver-nm{min-width:0;overflow-wrap:anywhere;line-height:1.45}
   .ver-ops{display:flex;align-items:center;gap:3px;flex:0 0 auto;white-space:nowrap}
   .ver-size{font-size:11px;white-space:nowrap}
   .ver.vcust{flex-direction:column;align-items:stretch;gap:3px}
@@ -2900,7 +2905,7 @@ const ADMIN_HTML = `<!doctype html>
         background:#eef3ff;color:var(--brand);flex:0 0 auto}
   .ver.vcust.old .vtag{background:#f2f0ea;color:#888}
   .ver-sub{display:flex;align-items:flex-start;gap:6px;min-width:0;padding-left:1px}
-  .ver-subtx{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
+  .ver-subtx{flex:1 1 auto;min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.45;font-size:11px}
   .vmore{flex:0 0 auto;position:relative}
   .vmore>summary{list-style:none;cursor:pointer;font-size:11px;color:var(--brand);white-space:nowrap}
   .vmore>summary::-webkit-details-marker{display:none}
@@ -2936,7 +2941,7 @@ const ADMIN_HTML = `<!doctype html>
   .scopy{border:0;background:var(--brand);color:#fff;font-size:12px;padding:5px 10px;border-radius:7px}
   .grow{display:flex;align-items:center;gap:7px;padding:8px 2px;border-top:1px solid var(--line)}
   .grow:first-child{border-top:0}
-  .grow .gname{flex:1;min-width:0;cursor:pointer;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .grow .gname{flex:1;min-width:0;cursor:pointer;font-size:14px;line-height:1.45;overflow-wrap:anywhere}
   .grow.on .gname{font-weight:700;color:var(--brand)}
   /* 2026-12-26：书单管理——列表快控卡片 + 弹窗分段/全屏 */
   .cat-tools{display:flex;align-items:center;gap:6px;margin-bottom:8px;min-width:0}
@@ -2952,7 +2957,7 @@ const ADMIN_HTML = `<!doctype html>
          font-size:13px;margin:0;min-width:0;cursor:pointer;line-height:1.4}
   .vpick:first-child{border-top:0}
   .vpick input[type="checkbox"]{width:16px;height:16px;flex:0 0 16px;margin:0;padding:0}
-  .vpick .vpname{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .vpick .vpname{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;line-height:1.4}
   .vpick .tag{flex:0 0 auto}
   .vpick.off{background:#f5f4f1;color:var(--sub);cursor:default}
   .vpick .vpnote{flex:0 0 auto;font-size:11px;color:var(--sub)}
@@ -2964,7 +2969,7 @@ const ADMIN_HTML = `<!doctype html>
   .cat-cov-none{width:38px;height:50px;border-radius:4px;background:#f2f0ea;color:#aaa;font-size:9px;display:flex;align-items:center;justify-content:center;flex:0 0 auto}
   .cat-info{flex:1 1 auto;min-width:0}
   .cat-t-row{display:flex;align-items:center;gap:6px;min-width:0}
-  .cat-title{flex:1 1 auto;min-width:0;font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cat-title{flex:1 1 auto;min-width:0;font-weight:700;font-size:14px;line-height:1.45;overflow-wrap:anywhere}
   .cat-tog{flex:0 0 auto;border:1px solid var(--line);background:#fff;border-radius:99px;font-size:11px;
     padding:2px 8px;cursor:pointer;white-space:nowrap;color:var(--sub)}
   .cat-tog.on{background:#e6f7ee;color:var(--ok);border-color:#bfe6cf}
@@ -2974,7 +2979,7 @@ const ADMIN_HTML = `<!doctype html>
   .cat-pay.free{background:#e6f7ee;color:var(--ok);border-color:#bfe6cf}
   .cat-pay.paid{background:#fff3e8;color:#b9661b;border-color:#f2d4b5}
   .cat-price{border:1px dashed var(--line);background:#fff;border-radius:99px;font-size:11px;padding:1px 7px;cursor:pointer;color:#b9661b;font-weight:600}
-  .cat-meta,.cat-note{font-size:11px;color:var(--sub);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cat-meta,.cat-note{font-size:11px;color:var(--sub);margin-top:3px;line-height:1.5;overflow-wrap:anywhere}
   .cat-note{color:#8a6d3b}
   .cat-act{display:flex;align-items:center;gap:6px;margin:6px 0 0 62px}
   .cat-act .dots{margin-left:auto}
@@ -3004,7 +3009,7 @@ const ADMIN_HTML = `<!doctype html>
   .ar-book{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 2px;border-top:1px solid var(--line)}
   .ar-book:first-child{border-top:0}
   .ar-book>.lkq{flex:1 1 140px;min-width:0}
-  .ar-book>.lkq b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+  .ar-book>.lkq b{display:block;font-size:13px;line-height:1.45;overflow-wrap:anywhere}
   .ar-bkctl{display:flex;flex-wrap:wrap;align-items:center;gap:6px;flex:1 1 100%;min-width:0;padding-left:22px}
   .ar-bkctl select{flex:0 1 auto;width:auto;max-width:56%;padding:6px 8px;font-size:12px;height:32px}
   .ar-bkctl input[type="number"]{flex:0 0 58px;width:58px;padding:6px 6px;font-size:12px;height:32px}
@@ -3049,7 +3054,7 @@ const ADMIN_HTML = `<!doctype html>
   .pndmore summary{cursor:pointer}
   .pndfull{white-space:pre-wrap;word-break:break-word;color:var(--ink);line-height:1.6;margin-top:3px}
   /* 2027-01-01：按人发书-发网盘，定制版用箭头收起，点开显示全部完整书名 */
-  .pndbk-h b{display:block;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pndbk-h b{display:block;flex:0 1 auto;min-width:0;line-height:1.45;overflow-wrap:anywhere}
   .pndcust{margin-top:4px;border-top:1px dashed var(--line);padding-top:2px}
   .pndcust>summary{list-style:none;cursor:pointer;font-size:12px;color:var(--sub);padding:5px 0;
                    display:flex;align-items:center;gap:4px;flex-wrap:wrap}
@@ -3060,20 +3065,26 @@ const ADMIN_HTML = `<!doctype html>
   .pndcust-list{padding:0 0 2px 2px}
   .pndcust .pndcl{align-items:flex-start;flex-wrap:nowrap}
   .pndcust .pndfullname{white-space:normal;overflow:visible;text-overflow:clip;word-break:break-word;line-height:1.5;padding-top:1px}
-  .maildet{font-size:11px;line-height:1.45;color:var(--sub)}
-  .maildet>summary{cursor:pointer}
+  /* 网盘备用链接：同 QQ+同书多定制版合并一行；版本名完整换行，不再截断+展开重复 */
+  #ndList .nd-main{flex:1 1 160px;min-width:0;display:flex;flex-direction:column;gap:2px}
+  #ndList .nd-lb{font-size:13px;line-height:1.5;overflow-wrap:anywhere;word-break:break-word}
+  #ndList .nd-sub{font-size:12px;color:var(--sub);line-height:1.45;overflow-wrap:anywhere}
+  #ndList .pndopt{align-items:flex-start}
+  #ndList .pndopt>.tag{flex:0 0 auto;white-space:nowrap}
   #mailList .lkq{min-width:0}
-  #mailList .lkq .meta{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  #mailList .maildet .meta{font-size:11px}
-  .rc-sub .meta{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+  #mailList .lkq .meta{display:block;max-width:100%;white-space:normal;overflow-wrap:anywhere;line-height:1.5}
+  #mailList .lkrow{align-items:flex-start}
+  #mailList .lkq b{line-height:1.45}
+  .rc-sub .meta{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+  .rcrow.pprow .rc-sub .meta,.rcrow.pprow .rc-sub .sub{max-width:100%;white-space:normal;overflow-wrap:anywhere}
   /* 书单条目卡片沿用原 .card 外观，但不再计入“独立模块 card”统计 */
   .bkitem{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px;
           box-shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px rgba(0,0,0,.03)}
-  /* 下载分享链接行：单行紧凑模式，避免 375px 下标题/时间换行堆高 */
+  /* 下载分享链接行：标题/到期/次数直接可读（不截断），操作收 复制/改期/更多▾ */
   #lkList .lkrow{flex-wrap:wrap;row-gap:4px;padding:7px 2px}
-  #lkList .lkq{flex:1 1 calc(100% - 28px);min-width:0;flex-direction:row;align-items:baseline;gap:4px;overflow:hidden}
-  #lkList .lkq b{display:block;flex:0 1 auto;max-width:46%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
-  #lkList .lkq .sub{display:block;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.35}
+  #lkList .lkq{flex:1 1 100%;min-width:0;flex-direction:column;align-items:stretch;gap:2px}
+  #lkList .lkq b{display:block;max-width:100%;white-space:normal;overflow-wrap:anywhere;font-size:13px;line-height:1.45}
+  #lkList .lkq .sub{display:block;white-space:normal;overflow-wrap:anywhere;line-height:1.4}
   #lkList .lk-ops{display:flex;align-items:center;gap:6px;flex:1 1 100%;min-width:0;padding-left:24px}
   #lkList .lk-ops .mini{flex:0 0 auto;white-space:nowrap}
   #lkList .lk-ops .dots{margin-left:auto}
@@ -3164,8 +3175,7 @@ const ADMIN_HTML = `<!doctype html>
   .bb-label{font-size:11px;color:var(--sub);letter-spacing:.04em;flex:0 0 auto}
   .bb-book{flex:1;min-width:0;display:flex;align-items:center;gap:8px;background:none;border:0;
            padding:2px 0;text-align:left;cursor:pointer;font:inherit;color:var(--ink)}
-  .bb-name{font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-           max-width:46vw}
+  .bb-name{font-weight:600;font-size:14px;line-height:1.4;overflow-wrap:anywhere;max-width:56vw}
   .bb-meta{font-size:11px;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .bb-expand{color:var(--sub);font-size:12px;flex:0 0 auto}
   .bb-sel{position:absolute;left:10px;right:10px;top:38px;z-index:30;display:none;
@@ -3178,11 +3188,11 @@ const ADMIN_HTML = `<!doctype html>
            background:none;padding:9px 10px;border-radius:9px;cursor:pointer;min-height:44px}
   .bb-item:hover{background:#f5f7fb}
   .bb-item.on{background:#eef3ff}
-  .bb-it{font-size:14px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .bb-it{font-size:14px;font-weight:600;color:var(--ink);line-height:1.45;overflow-wrap:anywhere}
   .bb-item.on .bb-it{color:var(--brand)}
   .bb-im{font-size:11px;color:var(--sub);font-variant-numeric:tabular-nums}
   @media(max-width:720px){
-    .bb-name{max-width:44vw}
+    .bb-name{max-width:48vw}
     /* 截止时间是运营最关心的信息，手机上也不能藏（原来 display:none） */
     .bb-meta{font-size:10px;max-width:30vw}
   }
@@ -3236,12 +3246,9 @@ const ADMIN_HTML = `<!doctype html>
         <a data-tab="codes">发码中心</a>
         <a data-tab="share">分享链接管理</a>
         <a data-tab="books">书籍管理</a>
-        <a data-tab="archive">归档与重打</a>
         <a data-tab="catalog">书单管理</a>
         <a data-tab="contacts">联系人</a>
-        <a data-tab="mail">邮件管理</a>
-        <a data-tab="password">管理口令</a>
-        <a data-tab="system">系统信息</a>
+        <a data-tab="system">系统管理</a>
       </nav>
     </div>
   </header>
@@ -3279,6 +3286,7 @@ const ADMIN_HTML = `<!doctype html>
   <div class="seg" id="booksSeg" role="tablist" aria-label="书籍管理分页">
     <button type="button" role="tab" data-bt="master" class="on">母本管理</button>
     <button type="button" role="tab" data-bt="files">成品管理</button>
+    <button type="button" role="tab" data-bt="archive">归档</button>
     <button type="button" role="tab" data-bt="trace">溯源</button>
   </div>
   <div id="tab-books-master">
@@ -3289,15 +3297,6 @@ const ADMIN_HTML = `<!doctype html>
         <button class="btn fix" id="doNewBook">创建</button>
       </div>
       <div class="sub" style="margin-top:6px">创建后上传母本；同一本书可上传多个版本。</div>
-    </div>
-    <div class="card" id="bookArchiveTop">
-      <h2>冷归档策略</h2>
-      <div class="row" style="flex-wrap:wrap;gap:8px">
-        <label class="sub"><input type="checkbox" id="bkArcOn"> 开启自动归档（全局）</label>
-        <label class="sub">默认 N 天 <input id="bkArcDays" type="number" min="1" max="365" style="width:76px"></label>
-        <button class="btn sm" id="bkArcSave">保存</button>
-      </div>
-      <div class="sub" style="margin-top:4px">每本书可在下方卡片单独设为「跟随全局 / 单独关闭归档 / 自定义天数」；手动「立即归档」不受 N 天限制。</div>
     </div>
     <div class="steps" id="bkFilter" style="margin:8px 0" role="tablist" aria-label="书籍筛选">
       <button type="button" role="tab" data-bf="all" class="on">全部</button>
@@ -3388,6 +3387,44 @@ const ADMIN_HTML = `<!doctype html>
         <button class="btn fix" id="doTrace">查询</button>
       </div>
       <div id="traceOut" style="margin-top:12px"></div>
+    </div>
+  </div>
+
+  <!-- 归档与重打 -->
+  <div id="tab-archive" class="hide">
+    <div class="card">
+      <h2>归档与重生成设置</h2>
+      <div class="ar-set">
+        <label class="ar-f chk"><input type="checkbox" id="arEnabled"> 开启自动归档</label>
+        <label class="ar-f chk"><input type="checkbox" id="arRegen"> 开启清理后自动重生成</label>
+        <label class="ar-f">默认 N 天 <input id="arDays" type="number" min="1" max="365"></label>
+        <label class="ar-f">每书每日重生成次数 <input id="arRegenDaily" type="number" min="1" max="20"></label>
+        <label class="ar-f">重生成码有效小时 <input id="arRegenHours" type="number" min="1" max="168"></label>
+      </div>
+      <div class="ar-act">
+        <button class="btn sm" id="arSave">保存全局设置</button>
+        <span class="sub" id="arSaveOut"></span>
+      </div>
+      <hr style="border:0;border-top:1px solid var(--line);margin:14px 0 10px">
+      <h2>B2 归档与容量</h2>
+      <div id="arB2" class="meta" style="line-height:1.9">读取中…</div>
+      <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
+        <button class="btn sm ghost" id="arGc">清理历史版本成品</button>
+        <button class="btn sm ghost" id="arRefresh">刷新</button>
+        <span class="sub" id="arGcOut"></span>
+      </div>
+      <div id="arFail" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <h2>按书归档策略 <span class="sub">勾选后可立即归档</span></h2>
+      <div id="arBooks"><div class="empty">加载中…</div></div>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:8px">
+        <button class="btn sm" id="arBatch">立即归档所选</button>
+        <span class="sub" id="arRunOut"></span>
+      </div>
+      <hr style="border:0;border-top:1px solid var(--line);margin:14px 0 10px">
+      <h2>重生成任务 <span class="sub" id="arTaskN"></span></h2>
+      <div id="arTasks"><div class="empty">加载中…</div></div>
     </div>
   </div>
 
@@ -4091,8 +4128,27 @@ const ADMIN_HTML = `<!doctype html>
     </div>
   </div>
 
-  <!-- 邮件管理：通道状态 + 领取码策略（部署级只读）+ 测试收件邮箱 -->
-  <div id="tab-mail" class="hide">
+  <!-- 系统管理：登录管理 / 邮件管理 / 存储配额 / 运行体检 / 日志备份 -->
+  <div id="tab-system" class="hide">
+    <div class="seg" id="sysSeg" role="tablist" aria-label="系统管理分页">
+      <button type="button" role="tab" data-st="login">登录管理</button>
+      <button type="button" role="tab" data-st="mail">邮件管理</button>
+      <button type="button" role="tab" data-st="storage" class="on">存储配额</button>
+      <button type="button" role="tab" data-st="health">运行体检</button>
+      <button type="button" role="tab" data-st="logs">日志备份</button>
+    </div>
+    <div id="tab-pw" class="hide">
+    <div class="card">
+      <h2>修改管理员口令</h2>
+      <div class="banner warn" id="pwHint">改完后，其他设备上的登录会立刻失效。</div>
+      <input id="pwOld" type="password" autocomplete="current-password" placeholder="当前口令">
+      <input id="pwNew" type="password" autocomplete="new-password" placeholder="新口令（至少 6 位）" style="margin-top:8px">
+      <input id="pwNew2" type="password" autocomplete="new-password" placeholder="再输一次新口令" style="margin-top:8px">
+      <button class="btn wide" id="doPw">修改口令</button>
+      <div id="pwOut" class="sub" style="margin-top:8px"></div>
+    </div>
+    </div>
+    <div id="tab-mail" class="hide">
     <div class="card">
       <h2>邮件通道（<span id="mailReady">0</span>/4 已配置）</h2>
       <div class="sub">读者自助领取码走这里：按日/月额度轮询，一家失败自动跳下一家，冷却结束自动恢复。</div>
@@ -4134,75 +4190,24 @@ const ADMIN_HTML = `<!doctype html>
         这里会自动显示「可用 / 未配置」。一家失败会冷却 5 分钟后自动换下一家。
       </div>
     </details>
-  </div>
-
-  <!-- 管理口令 -->
-  <div id="tab-pw" class="hide">
-    <div class="card">
-      <h2>修改管理员口令</h2>
-      <div class="banner warn" id="pwHint">改完后，其他设备上的登录会立刻失效。</div>
-      <input id="pwOld" type="password" autocomplete="current-password" placeholder="当前口令">
-      <input id="pwNew" type="password" autocomplete="new-password" placeholder="新口令（至少 6 位）" style="margin-top:8px">
-      <input id="pwNew2" type="password" autocomplete="new-password" placeholder="再输一次新口令" style="margin-top:8px">
-      <button class="btn wide" id="doPw">修改口令</button>
-      <div id="pwOut" class="sub" style="margin-top:8px"></div>
     </div>
-  </div>
-
-  <!-- 归档与重打 -->
-  <div id="tab-archive" class="hide">
-    <div class="card">
-      <h2>归档与重生成设置</h2>
-      <div class="ar-set">
-        <label class="ar-f chk"><input type="checkbox" id="arEnabled"> 开启自动归档</label>
-        <label class="ar-f chk"><input type="checkbox" id="arRegen"> 开启清理后自动重生成</label>
-        <label class="ar-f">默认 N 天 <input id="arDays" type="number" min="1" max="365"></label>
-        <label class="ar-f">每书每日重生成次数 <input id="arRegenDaily" type="number" min="1" max="20"></label>
-        <label class="ar-f">重生成码有效小时 <input id="arRegenHours" type="number" min="1" max="168"></label>
-      </div>
-      <div class="ar-act">
-        <button class="btn sm" id="arSave">保存全局设置</button>
-        <span class="sub" id="arSaveOut"></span>
-      </div>
-      <hr style="border:0;border-top:1px solid var(--line);margin:14px 0 10px">
-      <h2>B2 归档与容量</h2>
-      <div id="arB2" class="sub" style="line-height:1.9">读取中…</div>
-      <div class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
-        <button class="btn sm ghost" id="arGc">清理历史版本成品</button>
-        <button class="btn sm ghost" id="arRefresh">刷新</button>
-        <span class="sub" id="arGcOut"></span>
-      </div>
-      <div id="arFail" style="margin-top:8px"></div>
-    </div>
-    <div class="card">
-      <h2>按书归档策略 <span class="sub">勾选后可立即归档</span></h2>
-      <div id="arBooks"><div class="empty">加载中…</div></div>
-      <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:8px">
-        <button class="btn sm" id="arBatch">立即归档所选</button>
-        <span class="sub" id="arRunOut"></span>
-      </div>
-      <hr style="border:0;border-top:1px solid var(--line);margin:14px 0 10px">
-      <h2>重生成任务 <span class="sub" id="arTaskN"></span></h2>
-      <div id="arTasks"><div class="empty">加载中…</div></div>
-    </div>
-  </div>
-
-  <!-- 系统信息 -->
-  <div id="tab-system" class="hide">
+    <div id="tab-sys-storage">
     <div class="card" id="storageCard">
       <h2>存储与流量 <span class="sub" id="stAt"></span></h2>
-      <div id="storageBody" class="sub" style="line-height:1.9">读取中…</div>
+      <div id="storageBody" class="meta" style="line-height:1.9">读取中…</div>
       <button class="btn sm ghost" id="stRefresh" style="margin-top:8px">刷新</button>
     </div>
     <div class="card">
       <h2>存储配额</h2>
       <div class="mnum" id="sysUsed">—</div>
       <div class="pb" style="margin-top:8px"><i id="sysBar" style="width:2%"></i></div>
-      <div class="sub" id="sysQuota" style="margin-top:8px">读取中…</div>
+      <div class="meta" id="sysQuota" style="margin-top:8px">读取中…</div>
     </div>
+    </div>
+    <div id="tab-sys-health" class="hide">
     <div class="card">
       <h2>运行信息</h2>
-      <div id="sysInfo" class="sub">读取中…</div>
+      <div id="sysInfo" class="meta">读取中…</div>
     </div>
     <div class="card">
       <h2>依赖体检 <span class="sub" id="depsAt"></span></h2>
@@ -4213,9 +4218,11 @@ const ADMIN_HTML = `<!doctype html>
       <div id="depsList"><div class="empty">进入本页会自动检测</div></div>
       <button class="btn sm ghost" id="depsRun" style="margin-top:8px">重新检测</button>
     </div>
+    </div>
+    <div id="tab-sys-logs" class="hide">
     <div class="card">
       <h2>备份与恢复 <span class="sub" id="bkAt"></span></h2>
-      <div class="sub" id="bkMeta" style="line-height:1.8">读取中…</div>
+      <div class="meta" id="bkMeta" style="line-height:1.8">读取中…</div>
       <div class="row" style="margin-top:8px;flex-wrap:wrap">
         <button class="btn sm" id="bkRun">立即备份</button>
         <button class="btn sm ghost" id="bkRefresh">刷新</button>
@@ -4238,6 +4245,7 @@ const ADMIN_HTML = `<!doctype html>
         <button class="btn sm ghost fix" id="auditRun">查询</button>
       </div>
       <div id="auditList"><div class="empty">加载中…</div></div>
+    </div>
     </div>
   </div>
 
@@ -4529,27 +4537,26 @@ var PANES = {
   dash:     ["dash"],
   codes:    ["codes"],
   share:    ["share"],
-  mail:     ["mail"],
-  books:    ["books"],        // 母本/成品/溯源 是它的内部分页，不再各占一个导航项
-  archive:  ["archive"],      // 2026-12-30 冷归档 / 重生成任务
+  books:    ["books"],        // 母本/成品/归档/溯源 内部分页，不再占导航项
   catalog:  ["catalog"],      // 2026-12-19 公开书单（书单管理）
   contacts: ["contacts"],
-  password: ["pw"],
-  system:   ["system"]
+  system:   ["system"]        // 登录/邮件/存储配额/运行体检/日志备份 内部分页
 };
 var TITLES = {
   dash:     ["工作台", "存储、数量、正在分享的书"],
   codes:    ["发码中心", "选书 → 选人 → 打标 → 交付，一条线走完"],
   share:    ["分享链接管理", "只管理已生成的链接（生成入口在发码中心 ④）"],
-  mail:     ["邮件管理", "通道状态、领取码策略、测试收件邮箱"],
-  books:    ["书籍管理", "母本 / 成品 / 溯源 三页合一"],
-  archive:  ["归档与重打", "B2 冷归档、滚动清理、重生成任务"],
+  books:    ["书籍管理", "母本 / 成品 / 归档 / 溯源 四页合一"],
   catalog:  ["书单管理", "配置公开书单（/books/<token>）、打包组、书单分享链接"],
   contacts: ["联系人", "分组、黑名单"],
-  password: ["管理口令", "修改登录口令"],
-  system:   ["系统信息", "存储配额、依赖体检、域名与版本"]
+  system:   ["系统管理", "登录管理、邮件管理、存储配额、运行体检、日志备份"]
 };
+/* 旧地址兼容：?tab=archive / ?tab=mail / ?tab=password 自动落到新位置 */
+var LEGACY_BOOK_TAB = "", LEGACY_SYS_TAB = "";
 function switchTab(which){
+  if (which === "archive") { LEGACY_BOOK_TAB = "archive"; which = "books"; }
+  else if (which === "mail") { LEGACY_SYS_TAB = "mail"; which = "system"; }
+  else if (which === "password") { LEGACY_SYS_TAB = "login"; which = "system"; }
   if (!PANES[which]) which = "dash";
   Array.prototype.forEach.call(document.querySelectorAll("#nav a"), function(a){
     a.classList.toggle("on", a.getAttribute("data-tab") === which);
@@ -4587,6 +4594,7 @@ function switchTab(which){
       u.searchParams.set("tab", which);
       if (which !== "codes") u.searchParams.delete("step");
       if (which !== "books") u.searchParams.delete("bt");
+      if (which !== "system") u.searchParams.delete("st");
     }
     history.replaceState(null, "", u);
   } catch (_) { /* file:// 或老浏览器：忽略 */ }
@@ -4629,18 +4637,20 @@ var PANE_BOOT = {
     /* 直接深链进这一页时 S.books 可能还没到，下拉会是空的（点了像坏的） */
     if (!(S.books || []).length) loadBooks().then(loadLinks); else loadLinks();
   },
-  mail: function(){ loadMail(); renderMailPolicy(); },
   books: function(){
-    /* ?bt=master|files|trace 直达某个分页 */
-    var want = "";
-    try { want = new URLSearchParams(location.search).get("bt") || ""; } catch (_) { want = ""; }
+    /* ?bt=master|files|archive|trace 直达某个分页（旧 ?tab=archive 也会落到 archive） */
+    var want = LEGACY_BOOK_TAB; LEGACY_BOOK_TAB = "";
+    if (!want) { try { want = new URLSearchParams(location.search).get("bt") || ""; } catch (_) { want = ""; } }
     booksTab(want || BOOKS_TAB);
     if ((want || BOOKS_TAB) === "trace") loadTraceHistory();
   },
   contacts: function(){ ctTab("groups"); loadGroups(); loadBlocklist(); },
-  archive: function(){ loadArchive(); },
-  password: function(){ /* 静态表单 */ },
-  system: function(){ loadQuota(); loadSysInfo(); loadStorage(); loadDeps(false); loadBackup(); loadAudit(); }
+  system: function(){
+    /* ?st=login|mail|storage|health|logs 直达子页（旧 ?tab=mail/password 也自动落到这里） */
+    var want = LEGACY_SYS_TAB; LEGACY_SYS_TAB = "";
+    if (!want) { try { want = new URLSearchParams(location.search).get("st") || ""; } catch (_) { want = ""; } }
+    sysTab(want || SYS_TAB);
+  }
 };
 Array.prototype.forEach.call(document.querySelectorAll("#nav a"), function(a){
   a.setAttribute("role", "link");
@@ -4714,7 +4724,7 @@ function codeStep(n) {
 /* ① 书籍步骤的入口 */
 $("stepBookSel").onchange = function () { setBook(this.value); };
 $("bookToPeople").onclick = function () { codeStep(2); };
-$("bookUpload").onclick = function () { switchTab("books"); };
+$("bookUpload").onclick = function () { BOOKS_TAB = "master"; switchTab("books"); };
 $("ctxBookGo").onclick = function () { codeStep(1); setTimeout(function(){ if ($("stepBookSel")) $("stepBookSel").focus(); }, 30); };
 $("ctxTargetGo").onclick = function () { codeStep(2); };
 $("ctxTargetConfirm").onclick = function () {
@@ -4863,7 +4873,11 @@ function renderBookStep() {
 }
 function renderChips() {
   var b = currentBook();
-  if ($("ctxBookName")) $("ctxBookName").textContent = b ? ("#" + b.id + " " + b.title) : "未选择";
+  if ($("ctxBookName")) {
+    var ctxTxt = b ? ("#" + b.id + " " + b.title) : "未选择";
+    $("ctxBookName").textContent = ctxTxt;
+    $("ctxBookName").setAttribute("title", ctxTxt);
+  }
   renderTargetChip();
 }
 function renderTargetChip() {
@@ -5617,7 +5631,7 @@ function loadLinks(){
         /* 2026-12-13 第 3 条：过期/作废链接也要有勾选框（运营要批量删/批量改期）。 */
         '<label class="chk" style="flex:0 0 auto"><input type="checkbox" class="lkck" data-lkid="' +
         esc(x.id) + '" data-lkdead="' + (dead ? "1" : "0") + '"></label>' +
-        '<div class="lkq"><b title="' + esc(lTitle) + '">' + esc(clipTxt(lTitle, 10)) + '</b>' +
+        '<div class="lkq"><b>' + esc(lTitle) + '</b>' +
           '<span class="sub">#' + x.book_id +
           /* x.exp 是 UTC 裸串，直接 slice 会少 8 小时（运营实测 21:00 显示成 13:00）。 */
           ' · ' + esc(fmtDay(x.exp)) +
@@ -5790,15 +5804,16 @@ function loadMail() {
         cool = t > now;
       }
       var fromS = String(p.from || "未配置发件人");
+      /* 2027-01-02：恢复 3 行直显——通道名 / 完整代发邮箱 / 今日+本月(+小时)+剩余。
+       * 不再折叠「更多用量」，也不截断邮箱和剩余数字。 */
       return '<div class="lkrow' + (p.ready && !cool ? "" : " off") + '">' +
         '<div class="lkq"><b>' + (MAIL_NAME[p.id] || p.id) + '</b>' +
-          '<span class="meta">' + esc(clipTxt(fromS, 22)) +
-            ' · 今日 ' + pair("day") + ' · 剩 ' + (p.ready ? p.left : 0) + '</span>' +
-          '<details class="maildet"><summary>更多用量</summary><div class="meta">本月 ' + pair("month") +
+          '<span class="meta">' + esc(fromS) + '</span>' +
+          '<span class="meta">今日 ' + pair("day") + ' · 本月 ' + pair("month") +
             (Number(L.hour || 0) > 0 ? (' · 本小时 ' + pair("hour")) : "") +
-            ' · 剩余 ' + (p.ready ? p.left : 0) + '</div></details>' +
+            ' · 剩余 ' + (p.ready ? p.left : 0) + '</span>' +
           (cool ? '<span class="meta bad">冷却至 ' + esc(String(p.fail_until).slice(11, 16)) +
-                  '（' + esc(clipTxt(String(p.last_error || ""), 16)) + '）</span>' : "") +
+                  '（' + esc(String(p.last_error || "")) + '）</span>' : "") +
         '</div>' +
         '<span class="tag ' + (p.ready ? (cool ? "off" : "on") : "off") + '">' +
           (p.ready ? (cool ? "冷却中" : "可用") : "未配置") + '</span>' +
@@ -5831,9 +5846,9 @@ function loadMail() {
 /* 书籍管理三个分页：母本 / 成品 / 溯源。一次只显一个，分页条高亮跟着走。 */
 var BOOKS_TAB = "master";
 function booksTab(k) {
-  if (k !== "master" && k !== "files" && k !== "trace") k = "master";
+  if (k !== "master" && k !== "files" && k !== "archive" && k !== "trace") k = "master";
   BOOKS_TAB = k;
-  var map = { master: "tab-books-master", files: "tab-files", trace: "tab-trace" };
+  var map = { master: "tab-books-master", files: "tab-files", archive: "tab-archive", trace: "tab-trace" };
   Object.keys(map).forEach(function (key) {
     var el = $(map[key]);
     if (el) el.classList.toggle("hide", key !== k);
@@ -5850,6 +5865,7 @@ function booksTab(k) {
   } catch (_) { /* 忽略 */ }
   if (k === "master") loadBookPage();
   else if (k === "files") loadFiles();
+  else if (k === "archive") loadArchive();
   else if (k === "trace" && typeof loadTraceHistory === "function") loadTraceHistory();
 }
 if ($("booksSeg")) {
@@ -5857,6 +5873,42 @@ if ($("booksSeg")) {
     var t = e.target;
     if (!t || !t.getAttribute || !t.getAttribute("data-bt")) return;
     booksTab(t.getAttribute("data-bt"));
+  };
+}
+
+/* 系统管理五个子页：登录管理 / 邮件管理 / 存储配额 / 运行体检 / 日志备份 */
+var SYS_TAB = "storage";
+var SYS_TABS = { login: "tab-pw", mail: "tab-mail", storage: "tab-sys-storage", health: "tab-sys-health", logs: "tab-sys-logs" };
+function sysTab(k) {
+  if (!SYS_TABS[k]) k = "storage";
+  SYS_TAB = k;
+  Object.keys(SYS_TABS).forEach(function (key) {
+    var el = $(SYS_TABS[key]);
+    if (el) el.classList.toggle("hide", key !== k);
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("#sysSeg button"), function (b) {
+    var on = b.getAttribute("data-st") === k;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  try {
+    var u = new URL(location.href);
+    if (u.searchParams.get("tab") === "system") {
+      if (k === "storage") u.searchParams.delete("st"); else u.searchParams.set("st", k);
+      history.replaceState(null, "", u);
+    }
+  } catch (_) { /* 忽略 */ }
+  if (k === "login") { /* 静态表单 */ }
+  else if (k === "mail") { loadMail(); renderMailPolicy(); }
+  else if (k === "storage") { loadQuota(); loadStorage(); }
+  else if (k === "health") { loadSysInfo(); loadDeps(false); }
+  else if (k === "logs") { loadBackup(); loadAudit(); }
+}
+if ($("sysSeg")) {
+  $("sysSeg").onclick = function (e) {
+    var t = e.target && e.target.closest ? e.target.closest("button[data-st]") : null;
+    if (!t) return;
+    sysTab(t.getAttribute("data-st"));
   };
 }
 
@@ -5884,7 +5936,6 @@ function custShort(v) {
 function renderBookPage(){
   var box = $("bookList");
   if (!box) return;
-  try { bkArcSync(); } catch (_) { /* 忽略 */ }
   var bs = S.books || [];
   if (!bs.length) {
     box.innerHTML = '<div class="empty">还没有书，先在上面创建一本</div>';
@@ -5912,9 +5963,7 @@ function renderBookPage(){
             '<button class="lnk bad" data-vdel="' + v.id + '" data-vlb="' + esc(verName(v)) + '">删除</button>' +
           '</span>' +
         '</div>' +
-        (subTxt ? '<div class="ver-sub"><span class="sub ver-subtx" title="' + esc(subTxt) + '">' + esc(subTxt) + '</span>' +
-          (subTxt.length > 18 ? '<details class="vmore"><summary>详情</summary><div class="vfull">' +
-            esc(subParts.join("\\n")) + '</div></details>' : '') + '</div>' : '') +
+        (subTxt ? '<div class="ver-sub"><span class="sub ver-subtx">' + esc(subTxt) + '</span></div>' : '') +
       '</div>';
     }
     return '<div class="ver vnorm">' +
@@ -5931,21 +5980,6 @@ function renderBookPage(){
   }
   var cardRows = bs.map(function(b){
     var vs = b.versions || [];
-    var am = String(b.archive_mode || "inherit");
-    var ad = (b.archive_n_days == null || b.archive_n_days === "") ? "" : String(b.archive_n_days);
-    var arcRow = '<div class="row bk-arc" style="flex-wrap:wrap;gap:6px;padding:6px 0">' +
-      '<span class="meta">归档</span>' +
-      '<select data-bkmode="' + b.id + '" style="height:30px;width:auto;font-size:12px;padding:0 6px">' +
-        '<option value="inherit"' + (am === "inherit" ? " selected" : "") + '>跟随全局</option>' +
-        '<option value="off"' + (am === "off" ? " selected" : "") + '>单独关闭归档</option>' +
-        '<option value="custom"' + (am === "custom" ? " selected" : "") + '>自定义天数</option>' +
-      '</select>' +
-      '<input data-bkdays="' + b.id + '" type="number" min="1" max="365" value="' + esc(ad || "") + '" placeholder="N"' +
-        ' style="height:30px;width:62px;font-size:12px" ' + (am === "custom" ? "" : "disabled") + '>' +
-      '<span class="meta">天</span>' +
-      '<button class="lnk" data-bksave="' + b.id + '">保存归档策略</button>' +
-      '<button class="lnk" data-bkarch="' + b.id + '">立即归档</button>' +
-    '</div>';
     /* 2026-12-26：普通母本版本 vs 定制版（C）分开显示；多格式只按普通版本计 */
     var norm = vs.filter(function(v){ return String(v.kind || 'revision') !== 'custom'; });
     var cust = vs.filter(function(v){ return String(v.kind || 'revision') === 'custom'; });
@@ -5984,7 +6018,7 @@ function renderBookPage(){
     }
     var cardHtml = '<div class="bkitem">' +
       '<div class="bk-h">' +
-        '<div style="min-width:0;overflow:hidden"><b title="' + esc(b.title) + '">' + esc(clipTxt(b.title, 18)) + '</b>' +
+        '<div style="min-width:0"><b>' + esc(b.title) + '</b>' +
           '<div class="meta">' + fmtSize(b.size) + ' · ' + norm.length + ' 个普通版本' +
           (cust.length ? (' · 定制 ' + cust.length) : '') + ' · ' + (b.code_count || 0) + ' 个码</div></div>' +
         '<div class="bk-tags" style="display:flex;gap:5px;flex:0 0 auto;flex-wrap:nowrap">' +
@@ -5992,7 +6026,6 @@ function renderBookPage(){
           '<span class="tag ' + (b.live ? 'on' : 'off') + '">' + (b.live ? '开放中' : '已关闭') + '</span>' +
         '</div>' +
       '</div>' +
-      arcRow +
       '<div class="verlist">' + verHtml + custHtml + '</div>' +
       '<div class="bk-act">' +
         '<button class="btn sm" data-blink="' + b.id + '">生成短链</button>' +
@@ -6048,46 +6081,6 @@ function renderBookPage(){
       var list = x.parentNode;
       if (list) list.classList.add("all");
       x.classList.add("hide");
-    };
-  });
-  Array.prototype.forEach.call(document.querySelectorAll("[data-bkmode]"), function(x){
-    x.onchange = function(){
-      var bid = x.getAttribute("data-bkmode");
-      var inp = document.querySelector('[data-bkdays="' + bid + '"]');
-      if (inp) inp.disabled = x.value !== "custom";
-    };
-  });
-  Array.prototype.forEach.call(document.querySelectorAll("[data-bksave]"), function(x){
-    x.onclick = function(){
-      var bid = Number(x.getAttribute("data-bksave"));
-      var sel = document.querySelector('[data-bkmode="' + bid + '"]');
-      var inp = document.querySelector('[data-bkdays="' + bid + '"]');
-      var mode = sel ? sel.value : "inherit";
-      var days = inp ? Number(inp.value) : 0;
-      if (mode === "custom" && !(days >= 1 && days <= 365)) { toast("自定义天数需在 1–365 之间", "err"); return; }
-      x.disabled = true;
-      api("/api/admin/archive/book", { method: "POST", body: { book_id: bid, archive_mode: mode, archive_n_days: mode === "custom" ? days : null } })
-        .then(function(r){
-          x.disabled = false;
-          if (!r.data.ok) { toast(r.data.error || "保存失败", "err"); return; }
-          toast("归档策略已保存", "ok");
-          loadBookPage();
-        }, function(){ x.disabled = false; toast("网络异常", "err"); });
-    };
-  });
-  Array.prototype.forEach.call(document.querySelectorAll("[data-bkarch]"), function(x){
-    x.onclick = function(){
-      var bid = Number(x.getAttribute("data-bkarch"));
-      var b = (S.books || []).filter(function(z){ return Number(z.id) === bid; })[0] || {};
-      uiAsk({ title: "立即归档", html: "把《" + esc(b.title || ("#" + bid)) + "》当前可归档的成品立即上传到 B2？<br><br>会先上传并校验，成功后才删除 R2 对象；失败保留 R2 可重试。后台任务可能需要几分钟。", ok: "立即归档", danger: false }, function(){
-        api("/api/admin/archive/run", { method: "POST", body: { book_ids: [bid] } }).then(function(r){
-          if (!r.data.ok) { toast(r.data.error || "触发失败", "err"); return; }
-          toast("已触发归档任务，稍后刷新查看进度", "ok");
-          archiveRunOut("已触发，正在后台处理…", false);
-          setTimeout(function () { loadArchive(); }, 6000);
-          setTimeout(function () { loadArchive(); }, 20000);
-        });
-      });
     };
   });
   Array.prototype.forEach.call(document.querySelectorAll("[data-blink]"), function(x){
@@ -6491,24 +6484,6 @@ function loadSysInfo(){
 }
 
 /* ---------- 2026-12-30：冷归档 / 重生成 / 存储与流量（阶段 1） ---------- */
-function bkArcSync() {
-  var c = S.archCfg || {};
-  if ($("bkArcOn")) $("bkArcOn").checked = c.archive_enabled !== false;
-  if ($("bkArcDays")) $("bkArcDays").value = c.archive_n_days || 7;
-}
-if ($("bkArcSave")) $("bkArcSave").onclick = function () {
-  var btn = this;
-  btn.disabled = true;
-  api("/api/admin/archive/settings", { method: "POST", body: {
-    archive_enabled: $("bkArcOn") ? $("bkArcOn").checked : true,
-    archive_n_days: Number($("bkArcDays") ? $("bkArcDays").value : 7) || 7,
-  } }).then(function (r) {
-    btn.disabled = false;
-    if (!r.data.ok) { toast(r.data.error || "保存失败", "err"); return; }
-    S.archCfg = r.data.cfg || S.archCfg;
-    bkArcSync(); toast("全局归档设置已保存", "ok");
-  }, function () { btn.disabled = false; toast("网络异常", "err"); });
-};
 function stBytes(n) {
   n = Number(n || 0);
   if (n >= 1000000000) return (n / 1000000000).toFixed(2) + " GB";
@@ -6587,8 +6562,8 @@ function renderArchive(d) {
     $("arFail").innerHTML = fail.length
       ? ('<div class="bad">最近失败 ' + fail.length + ' 条（保留 R2，可重试）</div>' +
          fail.slice(0, 8).map(function (f) {
-           return '<div class="sub">#' + f.file_id + ' ' + esc(f.title || "") + ' · ' +
-             esc(String(f.last_error || "").slice(0, 80)) + '</div>';
+           return '<div class="sub" style="overflow-wrap:anywhere">#' + f.file_id + ' ' + esc(f.title || "") + ' · ' +
+             esc(String(f.last_error || "")) + '</div>';
          }).join("") +
          '<button class="btn sm ghost" id="arRetryFail" style="margin-top:6px">重试失败归档</button>')
       : '<div class="sub">没有失败的归档记录</div>';
@@ -6635,8 +6610,8 @@ function renderArchive(d) {
       var codeExp = t.code_expires_at ? (" · 码有效期至 " + sysUtcTime(t.code_expires_at)) : "";
       return '<div class="lkrow" style="align-items:flex-start;padding:7px 0;flex-wrap:wrap;gap:6px">' +
         '<div class="lkq"><b>QQ ' + esc(t.qq) + ' · 《' + esc(t.title || ("#" + t.book_id)) + '》</b>' +
-        '<span class="meta">' + REGEN_STATE_LABEL[t.status] || t.status + ' · ' + sysUtcTime(t.requested_at || t.created_at) + codeExp +
-        (t.error ? (' · <span class="bad">' + esc(String(t.error).slice(0, 80)) + '</span>') : '') + '</span></div>' +
+        '<span class="meta" style="overflow-wrap:anywhere">' + (REGEN_STATE_LABEL[t.status] || t.status) + ' · ' + sysUtcTime(t.requested_at || t.created_at) + codeExp +
+        (t.error ? (' · <span class="bad">' + esc(String(t.error)) + '</span>') : '') + '</span></div>' +
         (t.status === "done" ? '<button class="lnk" data-arnotify="' + esc(t.id) + '">重发通知</button>' : "") +
       '</div>';
     }).join("") : '<div class="empty">还没有重生成任务</div>';
@@ -6821,6 +6796,7 @@ function syncBookBar(){
   if (!name) return;
   var b = findBook(S.bookId);
   name.textContent = b ? b.title : "未选择书籍";
+  name.setAttribute("title", name.textContent);
   meta.textContent = b ? (b.share_close_at ? ("截止 " + fmtShort(b.share_close_at)) : "长期开放") : "";
   if (!b) { tag.textContent = "全局视图"; tag.className = "tag"; }
   else { tag.textContent = b.live ? "开放中" : "已关闭"; tag.className = "tag " + (b.live ? "on" : "off"); }
@@ -6839,7 +6815,7 @@ function renderBbMenu(){
     var on = Number(b.id) === Number(S.bookId);
     return '<button type="button" class="bb-item' + (on ? " on" : "") + '" role="option" ' +
       'aria-selected="' + (on ? "true" : "false") + '" data-book="' + b.id + '">' +
-      '<span class="bb-it">' + esc(b.title) + '</span>' +
+      '<span class="bb-it" title="' + esc(b.title) + '">' + esc(b.title) + '</span>' +
       '<span class="bb-im">#' + b.id + ' · ' + bbSize(b.size) + ' · ' +
         (b.live ? "开放中" : "未开放") + '</span></button>';
   }).join("");
@@ -6962,7 +6938,7 @@ function ppRow(x) {
   var ck = '<input type="checkbox" class="ppck" data-ck="' + esc(x.qq) + '"' +
            (PP.sel[x.qq] ? " checked" : "") + '>';
   var grp = (x.groups || []).length
-    ? '<span class="meta" style="overflow:hidden;text-overflow:ellipsis">' + esc(x.groups.join(" · ")) + '</span>'
+    ? '<span class="meta">' + esc(x.groups.join(" · ")) + '</span>'
     : (x.note ? '<span class="meta">' + esc(x.note) + '</span>' : "");
   var tags = '<span class="tag ' + (x.has_code ? "on" : "off") + '">' +
              (x.has_code ? "已发码" : "未发码") + '</span>' +
@@ -6973,8 +6949,10 @@ function ppRow(x) {
             (x.in_scope ? "在范围" : "范围外") + '</span>';
   }
   var lraw = (x.left_sum !== null && x.left_sum !== undefined) ? x.left_sum : x.left_min;
+  var lcap = Number(x.cap || 0);
   var left = (lraw === null || lraw === undefined)
-    ? "" : (Number(lraw) <= 0 ? "次数用完" : "剩 " + lraw + " 次");
+    ? "" : (Number(lraw) <= 0 ? ("剩 0" + (lcap > 0 ? ("/" + lcap) : "") + " 次")
+           : ("剩 " + lraw + (lcap > 0 ? ("/" + lcap) : "") + " 次"));
   /* 两行固定结构：第一行 QQ + 剩余次数（右对齐），第二行标签 + 分组。
    * 2026-12-26：多版本显示总剩余（每版上限×版本数），点 ▾ 展开每本明细。 */
   return '<div class="rcrow pprow">' + ck +
@@ -9829,7 +9807,7 @@ function pmNdRender() {
         }).join("") + '</div></details>';
     }
     return '<div class="pndbk" data-pndbk="' + g.id + '">' +
-      '<div class="pndbk-h"><b title="《' + esc(g.title) + '》">《' + esc(clipTxt(g.title, 15)) + '》</b>' +
+      '<div class="pndbk-h"><b>《' + esc(g.title) + '》</b>' +
         '<span class="sub" style="flex:1;min-width:0">' +
           (g.normal ? '普通版 1' : '无普通版') + (g.customs.length ? (' · 定制版 ' + g.customs.length) : '') +
         '</span>' +
@@ -9901,8 +9879,9 @@ function pmNdRow(t) {
   if (t.state === "done" && t.url) extra = '<div class="sub" style="word-break:break-all">' + esc(t.url) + (t.pwd ? ("  提取码：" + esc(t.pwd)) : "") + '</div>';
   if (t.state === "failed" && t.err) extra = '<div class="bad" style="word-break:break-all">' + esc(t.err) + '</div>';
   return '<div style="padding:5px 0;border-bottom:1px dashed var(--line)"><div><b>' + esc(t.title) + '</b>' +
-    (t.kind === "custom" ? (' <span class="tag on">定制' + (pmNdShort(t.label || "", 18) ? ("·" + esc(pmNdShort(t.label || "", 18))) : "") + '</span>') : '') +
-    ' ' + st + '</div>' + extra + '</div>';
+    (t.kind === "custom" ? ' <span class="tag on">定制</span>' : '') + ' ' + st + '</div>' +
+    (t.kind === "custom" && t.label ? '<div class="meta" style="overflow-wrap:anywhere;line-height:1.5">' + esc(t.label) + '</div>' : '') +
+    extra + '</div>';
 }
 function pmNdDraw() {
   var out = $("pmNdOut"); if (!out) return;
@@ -9910,8 +9889,7 @@ function pmNdDraw() {
   var ready = PMND.tasks.filter(function (t) { return t.state === "done" && t.url; });
   var nl = String.fromCharCode(10);
   var parts = ready.map(function (t) {
-    var lb = pmNdShort(t.label || "", 24);
-    var nm = t.title + (t.kind === "custom" ? ("（定制" + (lb ? ("·" + lb) : "") + "）") : "");
+    var nm = t.title + (t.kind === "custom" ? ("（定制" + (t.label ? ("·" + t.label) : "") + "）") : "");
     return nm + nl + t.url + (t.pwd ? ("  提取码：" + t.pwd) : "");
   });
   var ta = $("pmNdList");
@@ -9969,7 +9947,9 @@ function pmNdAfterMark(t, done) {
   }, function () { t.state = "failed"; t.err = "网络异常"; pmNdDraw(); done(false); });
 }
 function pmNdStartCustom(t, done) {
-  api("/api/admin/netdisk/custom", { method: "POST", body: { book_id: t.book_id, qq: PMND.qq, version_id: t.version_id } }).then(function (r) {
+  var vids = Array.isArray(t.version_ids) ? t.version_ids : (t.version_id ? [t.version_id] : []);
+  api("/api/admin/netdisk/custom", { method: "POST", body: {
+    book_id: t.book_id, qq: PMND.qq, version_id: vids[0], version_ids: vids } }).then(function (r) {
     var d = r.data || {};
     if (!d.ok) { t.state = "failed"; t.err = d.error || "生成定制网盘链接失败"; pmNdDraw(); done(false); return; }
     if (d.status === "ready" && d.share_url) {
@@ -9987,9 +9967,26 @@ if ($("pmNdGo")) $("pmNdGo").onclick = function () {
   if (!sel.length) { toast("先勾选要发的书（普通书或定制书）", "err"); return; }
   if (PMND.busy) { toast("上一批还在生成，请稍候", "err"); return; }
   PMND.busy = true; btn.disabled = true; btn.textContent = "生成中…";
-  PMND.tasks = sel.map(function (x) {
-    return { kind: x.kind, book_id: x.book_id, version_id: x.version_id, title: x.title, label: x.label,
-             state: "working", stateText: "准备提交…", url: "", pwd: "", err: "", plan: "", ndId: "" };
+  /* 2027-01-02：同一 QQ 同一本书的多个定制版合并成一个任务/一条链接（蓝奏同一目录多文件） */
+  PMND.tasks = [];
+  var custTask = {};
+  sel.forEach(function (x) {
+    if (x.kind === "custom") {
+      var t = custTask[x.book_id];
+      if (!t) {
+        t = { kind: "custom", book_id: x.book_id, version_id: x.version_id, version_ids: [],
+              title: x.title, label: "", state: "working", stateText: "准备提交…",
+              url: "", pwd: "", err: "", plan: "", ndId: "" };
+        custTask[x.book_id] = t; PMND.tasks.push(t);
+      }
+      if (t.version_ids.indexOf(x.version_id) < 0) {
+        t.version_ids.push(x.version_id);
+        t.label = t.label ? (t.label + " / " + x.label) : x.label;
+      }
+      return;
+    }
+    PMND.tasks.push({ kind: "normal", book_id: x.book_id, version_id: 0, title: x.title, label: "",
+                      state: "working", stateText: "准备提交…", url: "", pwd: "", err: "", plan: "", ndId: "" });
   });
   pmNdDraw();
   var left = PMND.tasks.length;
@@ -10418,10 +10415,10 @@ function loadNetdiskShares() {
   if (!box) return;
   api("/api/admin/netdisk/shares").then(function (r) {
     var list = (r.data || {}).shares || [];
-    if ($("ndCount")) $("ndCount").textContent = list.length ? "(" + list.length + ")" : "";
-    if ($("ndCount2")) $("ndCount2").textContent = list.length;
     var bar = $("ndBar");
     if (!list.length) {
+      if ($("ndCount")) $("ndCount").textContent = "";
+      if ($("ndCount2")) $("ndCount2").textContent = "0";
       if (bar) bar.classList.add("hide");
       box.innerHTML = '<div class="empty">还没有网盘备用链接。到「发码中心-交付与状态」点某人的【网盘】生成。</div>';
       return;
@@ -10429,8 +10426,6 @@ function loadNetdiskShares() {
     if (bar) bar.classList.remove("hide");
     if ($("ndAll")) $("ndAll").checked = false;
     var now = new Date().toISOString().slice(0, 19).replace("T", " ");
-    /* 2026-12-26：按「书 + QQ」聚合（一个目录=一张卡），卡内普通版/定制版分行；
-     * 长定制标签省略 + 可展开完整备注；行内只留 勾选 / 复制 / 删除。 */
     var groups = [], gmap = {};
     list.forEach(function (x) {
       var k = String(x.book_id) + "|" + String(x.qq);
@@ -10438,51 +10433,119 @@ function loadNetdiskShares() {
       if (!g) { g = { key: k, book_title: x.book_title || ("书 " + x.book_id), qq: x.qq, rows: [] }; gmap[k] = g; groups.push(g); }
       g.rows.push(x);
     });
+    var logicalCount = 0;
+    function statusTag(st) {
+      return st === "ready" ? '<span class="tag on">可用</span>'
+        : st === "failed" ? '<span class="tag bad">失败</span>'
+        : st === "deleting" ? '<span class="tag off">删除中</span>'
+        : '<span class="tag off">生成中</span>';
+    }
+    function expLine(x) {
+      var exp = x.expires_bj || ndBj(x.expires_at);
+      var expired = x.status === "ready" && x.expires_at && String(x.expires_at) <= now;
+      return exp ? ("到期 " + exp + (expired ? "（已过期）" : "") + " 北京") : "";
+    }
+    function mergeCustom(rows) {
+      var primary = rows.filter(function (x) { return x.status === "ready" && x.share_url; })[0]
+        || rows.filter(function (x) { return x.status === "pending"; })[0]
+        || rows.filter(function (x) { return x.status === "deleting"; })[0]
+        || rows[0];
+      var labels = [], seen = {};
+      var vids = {};
+      rows.forEach(function (x) {
+        if (x.version_id) vids[String(x.version_id)] = 1;
+        var vs = Array.isArray(x.versions) ? x.versions : [];
+        vs.forEach(function (v) {
+          if (!v) return;
+          if (v.version_id) vids[String(v.version_id)] = 1;
+          var lb = String(v.label || "").trim();
+          if (lb && !seen[lb]) { seen[lb] = 1; labels.push(lb); }
+        });
+        var lb2 = String(x.version_label || "").trim();
+        if (lb2 && !seen[lb2]) { seen[lb2] = 1; labels.push(lb2); }
+      });
+      var st = rows.some(function (x) { return x.status === "ready"; }) ? "ready"
+        : rows.some(function (x) { return x.status === "pending"; }) ? "pending"
+        : rows.some(function (x) { return x.status === "deleting"; }) ? "deleting" : "failed";
+      var err = (rows.filter(function (x) { return x.status === "failed" && x.error; })[0] || {}).error || "";
+      return {
+        id: primary.id, ids: rows.map(function (x) { return x.id; }),
+        status: st, share_url: primary.share_url || "", share_pwd: primary.share_pwd || "",
+        expires_at: primary.expires_at || "", expires_bj: primary.expires_bj || "",
+        version_labels: labels, version_count: Math.max(labels.length, Object.keys(vids).length, 1),
+        error: err, rows: rows
+      };
+    }
     box.innerHTML = groups.map(function (g) {
-      var rows = g.rows.map(function (x) {
-        var st = x.status === "ready" ? '<span class="tag on">可用</span>'
-               : x.status === "failed" ? '<span class="tag bad">失败</span>'
-               : x.status === "deleting" ? '<span class="tag off">删除中</span>'
-               : '<span class="tag off">生成中</span>';
-        var exp = x.expires_bj || ndBj(x.expires_at);
-        var expired = x.status === "ready" && x.expires_at && String(x.expires_at) <= now;
-        var expTxt = exp ? ("到期 " + exp + (expired ? "（已过期）" : "") + " 北京") : "";
-        var fullLabel = String(x.version_label || "");
-        var shortLabel = fullLabel ? pmNdShort(fullLabel, 20) : "";
-        var copyBtn = x.share_url
+      var entries = [], customBucket = null;
+      g.rows.forEach(function (x) {
+        if (x.kind === "custom") {
+          if (!customBucket) { customBucket = { kind: "custom", rows: [] }; entries.push(customBucket); }
+          customBucket.rows.push(x);
+        } else {
+          entries.push({ kind: "normal", row: x });
+        }
+      });
+      var rows = entries.map(function (en) {
+        if (en.kind === "custom") {
+          var c = mergeCustom(en.rows);
+          logicalCount++;
+          var expTxt = expLine({ status: c.status, expires_at: c.expires_at, expires_bj: c.expires_bj });
+          var copyBtn = c.share_url
+            ? ('<button class="mini" data-ndcopy="' + esc(String(c.share_url) + (c.share_pwd ? ("  提取码：" + c.share_pwd) : "")) +
+               '" title="' + esc(c.rows.map(function (x) { return (x.versions || []).map(function (v) { return v.filename || ""; }).join(" / "); }).filter(Boolean).join(" / ")) + '">复制</button>')
+            : "";
+          var nameHtml = c.version_labels.length
+            ? c.version_labels.map(function (s) { return esc(s); }).join(" / ")
+            : "定制版";
+          var rowHtml = '<div class="pndopt" style="flex-wrap:wrap;border-top:1px dashed var(--line);padding:7px 0">' +
+            '<input type="checkbox" class="ndck" data-ndck="' + esc(c.id) + '" style="flex:0 0 auto">' +
+            '<span class="tag on">定制版</span>' + statusTag(c.status) +
+            '<div class="nd-main">' +
+              '<div class="nd-lb">' + (c.version_count > 1 ? '<span class="tag" style="margin-right:4px">' + c.version_count + ' 个版本</span>' : '') + nameHtml + '</div>' +
+              (expTxt ? '<div class="nd-sub">' + esc(expTxt) + '</div>' : '') +
+            '</div>' +
+            copyBtn +
+            '<button class="mini bad" data-nddel="' + esc(c.id) + '">删除</button>' +
+            '</div>';
+          if (c.status === "failed" && c.error) {
+            rowHtml += '<div class="sub bad" style="padding-bottom:4px;overflow-wrap:anywhere">' + esc(c.error) + '</div>';
+          }
+          return rowHtml;
+        }
+        var x = en.row;
+        logicalCount++;
+        var exp2 = expLine(x);
+        var fullLabel = String(x.version_label || x.filename || "当前版本").trim();
+        var copy2 = x.share_url
           ? ('<button class="mini" data-ndcopy="' + esc(String(x.share_url) + (x.share_pwd ? ("  提取码：" + x.share_pwd) : "")) +
              '" title="' + esc((x.versions || []).map(function (v) { return v.filename || ""; }).filter(Boolean).join(" / ")) + '">复制</button>')
           : "";
-        var rowHtml = '<div class="pndopt" style="flex-wrap:wrap;border-top:1px dashed var(--line);padding:7px 0">' +
+        var rowHtml2 = '<div class="pndopt" style="flex-wrap:wrap;border-top:1px dashed var(--line);padding:7px 0">' +
           '<input type="checkbox" class="ndck" data-ndck="' + esc(x.id) + '" style="flex:0 0 auto">' +
-          '<span class="tag ' + (x.kind === "custom" ? "on" : "") + '">' + (x.kind === "custom" ? "定制版" : "普通版") + '</span>' +
-          (x.kind === "custom" ? st : "") +
-          '<span class="sub" style="flex:1 1 auto;min-width:0;overflow-wrap:anywhere">' +
-            esc(shortLabel || (x.filename || "当前版本")) + (expTxt ? (" · " + esc(expTxt)) : "") + '</span>' +
-          copyBtn +
+          '<span class="tag">普通版</span>' +
+          '<div class="nd-main"><div class="nd-lb">' + esc(fullLabel) + '</div>' +
+            (exp2 ? '<div class="nd-sub">' + esc(exp2) + '</div>' : '') + '</div>' +
+          copy2 +
           '<button class="mini bad" data-nddel="' + esc(x.id) + '">删除</button>' +
           '</div>';
-        if (x.kind === "custom" && fullLabel.length > 20) {
-          rowHtml += '<details class="pndmore" style="padding-left:0;margin:-4px 0 4px"><summary>展开完整备注</summary>' +
-            '<div class="pndfull">' + esc(fullLabel) + '</div></details>';
-        }
         if (x.status === "failed" && x.error) {
-          rowHtml += '<div class="sub bad" style="padding-bottom:4px">' + esc(x.error) + '</div>';
+          rowHtml2 += '<div class="sub bad" style="padding-bottom:4px;overflow-wrap:anywhere">' + esc(x.error) + '</div>';
         }
-        return rowHtml;
+        return rowHtml2;
       }).join("");
       return '<div class="pndbk" style="margin-bottom:8px">' +
         '<div class="pndbk-h"><b>' + esc(g.qq) + '</b>' +
         '<span class="sub" style="flex:1;min-width:0;overflow-wrap:anywhere">《' + esc(g.book_title) + '》</span>' +
-        '<span class="tag">' + g.rows.length + ' 条</span></div>' +
+        '<span class="tag">' + entries.length + ' 条</span></div>' +
         '<div class="pndopts">' + rows + '</div></div>';
     }).join("");
+    if ($("ndCount")) $("ndCount").textContent = logicalCount ? "(" + logicalCount + ")" : "";
+    if ($("ndCount2")) $("ndCount2").textContent = logicalCount;
     ndSelCount();
-    /* 2026-12-26：有"删除中"的链接时自动轮询刷新，直到后台删完从列表消失（不用手点刷新） */
     ndSchedulePoll(list.some(function (x) { return x.status === "deleting"; }));
   });
 }
-
 if ($("lkTabs")) $("lkTabs").onclick = function (e) {
   var b = e.target && e.target.closest ? e.target.closest("button[data-lktab]") : null;
   if (!b) return;
@@ -10697,7 +10760,7 @@ function loadDeps(force) {
           + c.days_left + ' 天</span>';
       return '<div class="dep"><span class="dot ' + depsTone(c.status) + '"></span>' +
         '<div class="dep-main"><div class="rc-line"><b>' + esc(c.name) + '</b>' + days + '</div>' +
-        '<div class="sub">' + esc(c.detail || "") + '</div></div></div>';
+        '<div class="meta">' + esc(c.detail || "") + '</div></div></div>';
     }).join("");
   }, function () {
     box.innerHTML = '<div class="bad">检测失败（网络或服务不可用）</div>';
@@ -10801,8 +10864,8 @@ function openTraceDetail(id) {
   api("/api/admin/trace/jobs/" + id).then(function (r) {
     var job = (r.data || {}).job;
     if (!job) { box.innerHTML = '<div class="bad">记录不存在</div>'; return; }
-    box.innerHTML = '<div class="card" style="margin-top:12px"><h2>详情 · ' +
-      esc((job.filename || "").slice(0, 40)) + '</h2>' +
+    box.innerHTML = '<div class="card" style="margin-top:12px"><h2 style="overflow-wrap:anywhere">详情 · ' +
+      esc(job.filename || "") + '</h2>' +
       renderTraceResult(job.result) +
       (job.status === "failed" ? '<div class="bad">' + esc(job.reason || "失败") + '</div>' : "") +
       '</div>';
@@ -11211,7 +11274,7 @@ function boot(){
       var wantGid = Number(qs.get("gid") || 0) || 0;
       if (wantGid) { PP.src = "group"; PP.gid = wantGid; }
     } catch (_) { want = ""; }
-    switchTab(PANES[want] ? want : "dash");
+    switchTab(want || "dash");
     /* ?step=2 直接落到某一步；?gid=3 预选分组（联系人页"给这个组发码"用） */
     if (wantStep && want === "codes") { S.explicitStep = true; codeStep(wantStep); }
     S.claimBase = d.claim_base || ("https://" + location.host);
@@ -14146,54 +14209,137 @@ export default {
                      books, customs }, 200, origin);
         }
 
-        /* ---------- 2026-12-26：定制版 C 生成（Actions 内打标 + 直传蓝奏，不写 R2 成品） ---------- */
+        /* ---------- 2026-12-26：定制版 C 生成（Actions 内打标 + 直传蓝奏，不写 R2 成品） ----------
+         * 2027-01-02：同 QQ + 同书多个定制版合并成一条分享（一个蓝奏目录）。支持 version_ids 多选；
+         * 已有有效定制分享则复用；缺的版本追加到同一条记录/同一目录，不重复建链接。 */
         if (p === "/api/admin/netdisk/custom" && req.method === "POST") {
           await ensureNetdisk(env);
           let b = {};
           try { b = await req.json(); } catch (_) { /* 空 body */ }
           const bookId = Number(b.book_id || 0);
-          const vid = Number(b.version_id || 0);
           const qq = String(b.qq || "").trim();
-          if (!bookId || !vid || !qq) return j({ ok: false, error: "缺 book_id / version_id / qq" }, 400, origin);
+          let vids = Array.isArray(b.version_ids)
+            ? b.version_ids.map((x) => Number(x))
+            : (b.version_id ? [Number(b.version_id)] : []);
+          vids = [...new Set(vids.filter((x) => Number.isInteger(x) && x > 0))];
+          if (!bookId || !vids.length || !qq) return j({ ok: false, error: "缺 book_id / version_id / qq" }, 400, origin);
           if (!/^\d{5,12}$/.test(qq)) return j({ ok: false, error: "填 5~12 位 QQ 号" }, 400, origin);
-          const v = rowsToObjs(await sql(env,
+          const ph = vids.map(() => "?").join(",");
+          const vers = rowsToObjs(await sql(env,
             `SELECT v.id, v.version_no, v.label, v.filename, v.size, v.is_current, v.kind, b.title AS book_title
                FROM book_versions v JOIN books b ON b.id=v.book_id
-              WHERE v.id=? AND v.book_id=? AND b.admin_id=?`, [vid, bookId, adminId]))[0];
-          if (!v || String(v.kind || "") !== "custom") {
-            return j({ ok: false, error: "这不是这本书的定制版" }, 404, origin);
+              WHERE v.book_id=? AND b.admin_id=? AND v.id IN (${ph}) ORDER BY v.version_no, v.id`,
+            [bookId, adminId, ...vids]));
+          if (vers.length !== vids.length) return j({ ok: false, error: "含不属于这本书的版本" }, 404, origin);
+          if (vers.some((v) => String(v.kind || "") !== "custom")) {
+            return j({ ok: false, error: "含非定制版：普通版请走领取页/短链" }, 400, origin);
           }
-          if (Number(v.is_current) !== 1) {
+          if (vers.some((v) => Number(v.is_current) !== 1)) {
             return j({ ok: false, code: "CUSTOM_ARCHIVED",
-                       error: "这是历史定制版（对应母本已归档），不参与发放" }, 409, origin);
+                       error: "含历史定制版（对应母本已归档），不参与发放" }, 409, origin);
           }
+          const ordered = vids.map((id) => vers.find((v) => Number(v.id) === id)).filter(Boolean);
+          const parseArr = (txt) => {
+            try { const a = JSON.parse(txt || "[]"); return Array.isArray(a) ? a : []; }
+            catch (_) { return []; }
+          };
           const nowStr = new Date().toISOString().slice(0, 19).replace("T", " ");
-          const cur = rowsToObjs(await sql(env,
-            `SELECT * FROM netdisk_shares WHERE admin_id=? AND book_id=? AND qq=? AND version_id=?
+          const actRows = rowsToObjs(await sql(env,
+            `SELECT * FROM netdisk_shares WHERE admin_id=? AND book_id=? AND qq=?
                AND IFNULL(kind,'normal')='custom'
-               AND status IN ('pending','ready','deleting') ORDER BY created_at DESC LIMIT 1`,
-            [adminId, bookId, qq, vid]))[0];
-          if (cur && cur.status === "ready" && cur.share_url &&
-              (!cur.expires_at || String(cur.expires_at) > nowStr)) {
-            return j({ ok: true, id: cur.id, status: "ready", share_url: cur.share_url,
-                       share_pwd: cur.share_pwd, expires_at: cur.expires_at, reused: true }, 200, origin);
+               AND (status='pending' OR status='deleting'
+                    OR (status='ready' AND (expires_at IS NULL OR expires_at > ?)))
+               ORDER BY (status='ready') DESC, created_at DESC`,
+            [adminId, bookId, qq, nowStr]));
+          let cur = actRows[0];
+          /* 2027-01-02：旧数据里同 QQ+同书每个定制版各占一行（但共用同一个蓝奏目录）。
+           * 首次再用到时把多条 ready 行合并成一条主记录（versions 合并、删冗余行），
+           * 这样“复用/追加”能识别已上传过的版本，不会重复上传。 */
+          if (cur && cur.status === "ready" && cur.share_url) {
+            const readyRows = actRows.filter((r) => r.status === "ready" && r.share_url);
+            if (readyRows.length > 1) {
+              const merged = [];
+              const seen = new Set();
+              const addV = (v) => {
+                if (!v) return;
+                const vid = v.version_id != null ? Number(v.version_id) : 0;
+                const key = String(vid) + "|" + String(v.filename || "");
+                if (seen.has(key)) return;
+                seen.add(key);
+                merged.push(v);
+              };
+              for (const r of readyRows) {
+                for (const v of parseArr(r.versions)) addV(v);
+                if (r.version_id) addV({ version_id: Number(r.version_id), filename: String(r.filename || ""),
+                  remote_id: String(r.remote_id || ""), label: "" });
+              }
+              const vidsNeed = [...new Set(merged.map((v) => Number(v.version_id)).filter(Boolean))];
+              if (vidsNeed.length) {
+                const vrows = rowsToObjs(await sql(env,
+                  `SELECT id,label FROM book_versions WHERE id IN (${vidsNeed.map(() => "?").join(",")})`, vidsNeed));
+                const lbMap = new Map(vrows.map((v) => [Number(v.id), String(v.label || "")]));
+                for (const v of merged) {
+                  if (!v.label && lbMap.has(Number(v.version_id))) v.label = lbMap.get(Number(v.version_id));
+                }
+              }
+              await sql(env, "UPDATE netdisk_shares SET versions=? WHERE id=?",
+                [JSON.stringify(merged).slice(0, 4000), cur.id]);
+              cur = { ...cur, versions: JSON.stringify(merged) };
+              for (const r of readyRows) {
+                if (r.id !== cur.id) await sql(env, "DELETE FROM netdisk_shares WHERE id=?", [r.id]);
+              }
+            }
+          }
+          if (cur && cur.status === "deleting") {
+            return j({ ok: false, error: "这条定制链接正在删除，请稍等几秒再试" }, 409, origin);
+          }
+          if (cur && cur.status === "ready" && cur.share_url) {
+            const have = new Set();
+            if (cur.version_id) have.add(Number(cur.version_id));
+            for (const v of parseArr(cur.versions)) if (v && v.version_id) have.add(Number(v.version_id));
+            const missing = vids.filter((vid) => !have.has(vid));
+            if (!missing.length) {
+              return j({ ok: true, id: cur.id, status: "ready", share_url: cur.share_url,
+                         share_pwd: cur.share_pwd, expires_at: cur.expires_at,
+                         version_ids: vids, reused: true }, 200, origin);
+            }
+            /* 已有有效分享，但所选里还有没传过的版本：沿用同一条记录/同一个目录追加 */
+            await sql(env,
+              "UPDATE netdisk_shares SET status='pending', req_versions=?, error=NULL, updated_at=datetime('now') WHERE id=?",
+              [JSON.stringify(missing), cur.id]);
+            const cb = await makeToken(env, "netdisk", cur.id, 1800);
+            const d = await dispatchCustomWm(env, cur.id, cb);
+            if (!d.ok) {
+              await sql(env,
+                "UPDATE netdisk_shares SET status='ready', error=?, updated_at=datetime('now') WHERE id=?",
+                [`custom dispatch failed: ${d.status}${d.body ? ": " + d.body : ""}`.slice(0, 200), cur.id]);
+              return j({ ok: false, error: "触发 GitHub Actions 失败：" + (d.body || d.status) }, 502, origin);
+            }
+            return j({ ok: true, id: cur.id, status: "pending", version_ids: missing, appended: true }, 200, origin);
           }
           if (cur && cur.status === "pending") {
+            const oldReq = parseArr(cur.req_versions);
+            if (!oldReq.length && cur.version_id) oldReq.push(Number(cur.version_id));
+            const mergedReq = [...new Set([...oldReq, ...vids])];
+            await sql(env,
+              "UPDATE netdisk_shares SET req_versions=?, updated_at=datetime('now') WHERE id=?",
+              [JSON.stringify(mergedReq), cur.id]);
             const ts = String(cur.updated_at || cur.created_at || "").replace(" ", "T") + "Z";
             const age = Date.now() - new Date(ts).getTime();
             if (Number.isFinite(age) && age > 120 * 1000) {
-              await sql(env, "UPDATE netdisk_shares SET updated_at=datetime('now'), error=NULL WHERE id=?", [cur.id]);
               const cb = await makeToken(env, "netdisk", cur.id, 1800);
               await dispatchCustomWm(env, cur.id, cb);
             }
-            return j({ ok: true, id: cur.id, status: "pending" }, 200, origin);
+            return j({ ok: true, id: cur.id, status: "pending", version_ids: mergedReq }, 200, origin);
           }
           const id = crypto.randomUUID();
-          const fname = String(v.filename || ((v.label || "定制") + ".epub"));
+          const first = ordered[0];
+          const fname = String(first.filename || ((first.label || "定制") + ".epub"));
           await sql(env,
-            `INSERT INTO netdisk_shares(id,admin_id,book_id,qq,version_id,filename,size,provider,status,kind,created_at,updated_at)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-            [id, adminId, bookId, qq, vid, fname, Number(v.size || 0), "lanzou", "pending", "custom", nowStr, nowStr]);
+            `INSERT INTO netdisk_shares(id,admin_id,book_id,qq,version_id,filename,size,provider,status,kind,req_versions,created_at,updated_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            [id, adminId, bookId, qq, Number(first.id), fname, Number(first.size || 0), "lanzou", "pending", "custom",
+             JSON.stringify(vids), nowStr, nowStr]);
           const cb = await makeToken(env, "netdisk", id, 1800);
           const d = await dispatchCustomWm(env, id, cb);
           if (!d.ok) {
@@ -14202,7 +14348,7 @@ export default {
               [`custom dispatch ${d.status}${d.body ? ": " + d.body : ""}`, id]);
             return j({ ok: false, id, error: "触发 GitHub Actions 失败：" + (d.body || d.status) }, 502, origin);
           }
-          return j({ ok: true, id, status: "pending" }, 200, origin);
+          return j({ ok: true, id, status: "pending", version_ids: vids }, 200, origin);
         }
 
         /* ---------- 网盘备用链接：生成 / 列表 / 删除 ---------- */
@@ -14285,10 +14431,27 @@ export default {
 
         if (p.startsWith("/api/admin/netdisk/shares/") && req.method === "DELETE") {
           await ensureNetdisk(env);
-          const id = p.split("/").pop();
-          const row = rowsToObjs(await sql(env,
+          let id = p.split("/").pop();
+          let row = rowsToObjs(await sql(env,
             "SELECT * FROM netdisk_shares WHERE id=? AND admin_id=?", [id, adminId]))[0];
           if (!row) return j({ ok: false, error: "记录不存在" }, 404, origin);
+          /* 2027-01-02：同一 QQ+同书的定制版共用「一个蓝奏目录/一条链接」。
+           * 删除其中一条 = 清掉该定制目录，同组历史行也一并移除（避免残留死链）。 */
+          if (String(row.kind || "") === "custom") {
+            const sibs = rowsToObjs(await sql(env,
+              `SELECT * FROM netdisk_shares WHERE admin_id=? AND book_id=? AND qq=?
+                 AND IFNULL(kind,'normal')='custom' AND id<>?`,
+              [adminId, row.book_id, row.qq, id]));
+            let primary = row;
+            if (!((primary.status === "ready" || primary.status === "failed") && primary.remote_id)) {
+              const alt = sibs.find((s) => (s.status === "ready" || s.status === "failed") && s.remote_id);
+              if (alt) primary = alt;
+            }
+            for (const sx of sibs) {
+              if (sx.id !== primary.id) await sql(env, "DELETE FROM netdisk_shares WHERE id=?", [sx.id]);
+            }
+            row = primary; id = primary.id;
+          }
           if ((row.status === "ready" || row.status === "failed") && row.remote_id) {
             await sql(env,
               "UPDATE netdisk_shares SET status='deleting', updated_at=datetime('now') WHERE id=?", [id]);
@@ -17531,24 +17694,47 @@ export default {
             rids = (vs0 || []).map((v) => String(v && v.remote_id || "")).filter(Boolean);
           } catch (_) { rids = []; }
           if (!rids.length && row.remote_id) rids = [String(row.remote_id)];
-          const ver = rowsToObjs(await sql(env,
-            "SELECT * FROM book_versions WHERE id=? AND book_id=?",
-            [row.version_id, row.book_id]))[0] || null;
-          let motherUrl = "";
-          if (row.status === "pending" && ver && ver.r2_key) {
-            const tk = await makeToken(env, "netdiskdl", ver.r2_key, 1800);
-            motherUrl = `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(ver.r2_key)}&t=${encodeURIComponent(tk)}&nd=1`;
+          let wantIds = [];
+          try {
+            const rq = row.req_versions ? JSON.parse(row.req_versions) : [];
+            if (Array.isArray(rq)) wantIds = rq.map((x) => Number(x)).filter((x) => x > 0);
+          } catch (_) { wantIds = []; }
+          if (!wantIds.length && row.version_id) wantIds = [Number(row.version_id)];
+          const mothers = [];
+          let ver = null;
+          if (row.status === "pending") {
+            for (const vid of wantIds) {
+              const v = rowsToObjs(await sql(env,
+                "SELECT * FROM book_versions WHERE id=? AND book_id=?",
+                [vid, row.book_id]))[0];
+              if (!v || !v.r2_key) continue;
+              if (!ver) ver = v;
+              const tk = await makeToken(env, "netdiskdl", v.r2_key, 1800);
+              mothers.push({
+                version_id: Number(v.id),
+                version_no: Number(v.version_no || 0),
+                label: String(v.label || ""),
+                filename: String(v.filename || ""),
+                size: Number(v.size || 0),
+                mother_url: `${env.PUBLIC_BASE}/dl?k=${encodeURIComponent(v.r2_key)}&t=${encodeURIComponent(tk)}&nd=1`,
+              });
+            }
           }
+          if (!ver && row.version_id) {
+            ver = rowsToObjs(await sql(env, "SELECT * FROM book_versions WHERE id=? AND book_id=?",
+              [row.version_id, row.book_id]))[0] || null;
+          }
+          const motherUrl = mothers.length ? mothers[0].mother_url : "";
           return j({ ok: true, id: row.id, kind: "custom", status: row.status,
-                     filename: ver && ver.filename ? ver.filename : (row.filename || "custom.epub"),
+                     filename: (ver && ver.filename) || row.filename || "custom.epub",
                      size: Number((ver && ver.size) || row.size || 0),
                      book_id: row.book_id, qq: row.qq,
                      book_title: String(bk.title || ""),
-                     version_id: row.version_id ? Number(row.version_id) : null,
+                     version_id: ver ? Number(ver.id) : (row.version_id ? Number(row.version_id) : null),
                      version_label: ver ? String(ver.label || "") : "",
                      mode: url.searchParams.get("mode") || "upload",
                      remote_id: row.remote_id || "", remote_ids: rids,
-                     mother_url: motherUrl, download_url: motherUrl,
+                     mother_url: motherUrl, download_url: motherUrl, mothers,
                      files: [], r2_key: "", provider: row.provider || "lanzou",
                      share_url: row.share_url || "",
                      creds: { server_secret: env.POC_SERVER_SECRET || "",
@@ -17645,6 +17831,20 @@ export default {
           versions = [{ version_id: row.version_id || null, filename: row.filename || "",
                         remote_id: String(b.remote_id || ""), label: "" }];
         }
+        /* 2027-01-02：定制版追加版本时，保留该记录里已上传的旧版本，合并成同一分享的版本清单 */
+        if (String(row.kind || "") === "custom" && b.ok && mainUrl) {
+          let prev = [];
+          try { const pv = row.versions ? JSON.parse(row.versions) : []; prev = Array.isArray(pv) ? pv : []; }
+          catch (_) { prev = []; }
+          if (prev.length) {
+            const seen = new Set(prev.map((v) => String(v && v.version_id != null ? v.version_id : "") + "|" + String((v && v.filename) || "")));
+            for (const v of versions) {
+              const k = String(v.version_id != null ? v.version_id : "") + "|" + String(v.filename || "");
+              if (!seen.has(k)) { prev.push(v); seen.add(k); }
+            }
+            versions = prev;
+          }
+        }
         if (!b.ok || !mainUrl) {
           await sql(env,
             "UPDATE netdisk_shares SET status='failed', error=?, updated_at=datetime('now') WHERE id=?",
@@ -17657,7 +17857,7 @@ export default {
         const exp = new Date(Date.now() + days * 86400000).toISOString().slice(0, 19).replace("T", " ");
         await sql(env,
           `UPDATE netdisk_shares SET status='ready', share_url=?, share_pwd=?, remote_id=?,
-                  versions=?, expires_at=?, error=NULL, updated_at=datetime('now') WHERE id=?`,
+                  versions=?, req_versions=NULL, expires_at=?, error=NULL, updated_at=datetime('now') WHERE id=?`,
           [mainUrl.slice(0, 500), String(b.share_pwd || "").slice(0, 20),
            dirId.slice(0, 100), JSON.stringify(versions).slice(0, 4000), exp, id]);
         /* 2026-12-26 定制版 C：没有 files 行（成品不入 R2），但水印映射必须落库，溯源才能解出。 */
@@ -17681,7 +17881,7 @@ export default {
                null,
                k.chaos_seed ?? null, k.chaos_mu ?? null,
                k.css_key ?? null, k.lsb_key ?? null,
-               row.version_id ? Number(row.version_id) : null]);
+               (r.version_id || row.version_id) ? Number(r.version_id || row.version_id) : null]);
           }
         }
         return j({ ok: true, status: "ready", expires_at: exp, versions: versions.length }, 200, origin);
